@@ -1,0 +1,5403 @@
+===== backend/config.py =====
+from pathlib import Path
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=BASE_DIR / ".env", extra="ignore")
+
+    finnhub_api_key: str = ""
+    jwt_secret: str = "dev-secret"
+    jwt_algorithm: str = "HS256"
+    jwt_expire_hours: int = 24
+    demo_email: str = "demo@volatilityanalyzer.com"
+    demo_password: str = "analyzer2026"
+    cors_origin: str = "http://localhost:3000"
+    cors_origin_regex: str = r"https://.*\.vercel\.app"
+    ml_model_path: str = "../quantile_lstm_model.keras"
+    cache_path: str = "../master_df_cache.parquet"
+    use_mock_finnhub: bool = True
+
+    @property
+    def ml_model_file(self) -> Path:
+        return (BASE_DIR / self.ml_model_path).resolve()
+
+    @property
+    def cache_file(self) -> Path:
+        return (BASE_DIR / self.cache_path).resolve()
+
+
+settings = Settings()
+
+
+===== backend/data/__init__.py =====
+
+
+===== backend/data/static.py =====
+# Final evaluated results from the research. Static between model releases.
+TICKERS = ["AAPL","MSFT","GOOGL","NVDA","AMZN","TSLA","AMD","NFLX","META","JPM",
+           "XOM","PFE","KO","WMT","DIS","GME","COIN","PLTR","SPY","QQQ"]
+
+MODEL_METRICS = [
+    {"metric": "Pinball Loss", "baseline": 0.009799, "hybrid": 0.007498},
+    {"metric": "MAE",          "baseline": 0.009868, "hybrid": 0.007429},
+    {"metric": "RMSE",         "baseline": 0.014910, "hybrid": 0.011459},
+]
+COVERAGE = {"hybrid": 82.87, "baseline": 75.09, "target": 80.0}
+DM_SUMMARY = {"statistic": 10.73, "p_value_display": "p < 10⁻¹⁵"}
+DM_PER_TICKER = [
+    {"ticker":"AAPL",  "dm_stat":0.625, "p_value":0.5317, "significant":False, "winner":"No significant difference"},
+    {"ticker":"AMD",   "dm_stat":4.097, "p_value":0.000042,"significant":True,  "winner":"GARCH Hybrid"},
+    {"ticker":"AMZN",  "dm_stat":-1.082,"p_value":0.2792, "significant":False, "winner":"No significant difference"},
+    {"ticker":"COIN",  "dm_stat":6.708, "p_value":0.0000000000197,"significant":True,"winner":"GARCH Hybrid"},
+    {"ticker":"DIS",   "dm_stat":0.617, "p_value":0.5369, "significant":False, "winner":"No significant difference"},
+    {"ticker":"GME",   "dm_stat":-0.942,"p_value":0.3460, "significant":False, "winner":"No significant difference"},
+    {"ticker":"GOOGL", "dm_stat":1.579, "p_value":0.1144, "significant":False, "winner":"No significant difference"},
+    {"ticker":"JPM",   "dm_stat":3.874, "p_value":0.000107,"significant":True, "winner":"GARCH Hybrid"},
+    {"ticker":"KO",    "dm_stat":8.803, "p_value":0.0,    "significant":True,  "winner":"GARCH Hybrid"},
+    {"ticker":"META",  "dm_stat":-1.230,"p_value":0.2188, "significant":False, "winner":"No significant difference"},
+    {"ticker":"MSFT",  "dm_stat":0.962, "p_value":0.3359, "significant":False, "winner":"No significant difference"},
+    {"ticker":"NFLX",  "dm_stat":-0.743,"p_value":0.4573, "significant":False, "winner":"No significant difference"},
+    {"ticker":"NVDA",  "dm_stat":1.759, "p_value":0.0786, "significant":False, "winner":"No significant difference"},
+    {"ticker":"PFE",   "dm_stat":3.620, "p_value":0.000294,"significant":True, "winner":"GARCH Hybrid"},
+    {"ticker":"PLTR",  "dm_stat":4.666, "p_value":0.0000031,"significant":True,"winner":"GARCH Hybrid"},
+    {"ticker":"QQQ",   "dm_stat":4.024, "p_value":0.0000573,"significant":True,"winner":"GARCH Hybrid"},
+    {"ticker":"SPY",   "dm_stat":7.674, "p_value":0.0,    "significant":True,  "winner":"GARCH Hybrid"},
+    {"ticker":"TSLA",  "dm_stat":3.751, "p_value":0.000176,"significant":True, "winner":"GARCH Hybrid"},
+    {"ticker":"WMT",   "dm_stat":3.024, "p_value":0.002499,"significant":True, "winner":"GARCH Hybrid"},
+    {"ticker":"XOM",   "dm_stat":2.530, "p_value":0.011421,"significant":True, "winner":"GARCH Hybrid"},
+]
+CALIBRATION = {
+    "perfect":  [{"x":0.0,"y":0.0},{"x":1.0,"y":1.0}],
+    "hybrid":   [{"x":0.10,"y":0.092},{"x":0.50,"y":0.513},{"x":0.90,"y":0.897}],
+    "baseline": [{"x":0.10,"y":0.083},{"x":0.50,"y":0.498},{"x":0.90,"y":0.862}],
+}
+
+
+===== backend/main.py =====
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from config import settings
+from routers import alerts, analytics, auth, history, universe
+
+app = FastAPI(title="Volatility Analyzer API", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[settings.cors_origin],
+    allow_origin_regex=settings.cors_origin_regex,  # wildcards are not valid in allow_origins
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(auth.router)
+app.include_router(universe.router)
+app.include_router(history.router)
+app.include_router(alerts.router)
+app.include_router(analytics.router)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+===== backend/models/__init__.py =====
+
+
+===== backend/models/schemas.py =====
+from pydantic import BaseModel
+from typing import Literal
+
+Severity = Literal['HIGH', 'MEDIUM', 'ELEVATED', 'NORMAL']
+
+
+class TickerData(BaseModel):
+    ticker: str
+    price: float
+    change_pct: float
+    high: float
+    low: float
+    volume: int
+    rolling_vol: float     # daily realized vol, decimal (e.g. 0.0112)
+    garch_vol: float       # GARCH conditional vol, same units
+    q10: float             # LSTM Q10 forecast, same units
+    q50: float
+    q90: float
+    volume_zscore: float   # sigma units, can be negative
+    severity: Severity
+    reason: str
+    as_of: str             # ISO-8601 UTC - when this snapshot was computed
+
+
+class AlertItem(BaseModel):
+    id: str
+    ticker: str
+    severity: Severity
+    reason: str
+    created_at: str        # ISO-8601 UTC
+
+
+class FanPoint(BaseModel):
+    date: str              # YYYY-MM-DD
+    actual_vol: float
+    q10: float
+    q50: float
+    q90: float
+    garch_vol: float
+
+
+class PricePoint(BaseModel):
+    date: str
+    price: float
+
+
+class ZScorePoint(BaseModel):
+    date: str
+    z: float
+
+
+class DMTestResult(BaseModel):
+    ticker: str
+    dm_stat: float
+    p_value: float
+    significant: bool
+    winner: Literal['GARCH Hybrid', 'No significant difference']
+
+
+class ModelMetric(BaseModel):
+    metric: str
+    baseline: float
+    hybrid: float
+
+
+class CalibrationPoint(BaseModel):
+    x: float
+    y: float
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: dict
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class UniverseSnapshot(BaseModel):
+    tickers: list[TickerData]
+    as_of: str
+    market_open: bool
+
+
+class AnalyticsResponse(BaseModel):
+    model_metrics: list[ModelMetric]
+    coverage: dict
+    dm_summary: dict
+    dm_per_ticker: list[DMTestResult]
+    calibration: dict
+
+
+===== backend/requirements.txt =====
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+pydantic==2.9.2
+pydantic-settings==2.5.2
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+bcrypt==4.0.1
+python-multipart==0.0.12
+finnhub-python==2.4.20
+tensorflow==2.17.0
+pandas==2.2.3
+numpy==1.26.4
+arch==7.1.0
+yfinance==0.2.44
+pyarrow==17.0.0
+httpx==0.27.2
+python-dotenv==1.0.1
+tzdata==2024.2
+
+
+===== backend/routers/__init__.py =====
+
+
+===== backend/routers/alerts.py =====
+from fastapi import APIRouter, Depends, HTTPException
+
+from models.schemas import AlertItem
+from routers.auth import verify_token
+from routers.universe import build_universe
+
+router = APIRouter(prefix="/api/v1/alerts", tags=["alerts"])
+
+# In-memory stores - replace with a DB in production.
+_known: dict[str, AlertItem] = {}   # every alert raised this process, keyed by id
+_dismissed: set[str] = set()
+_SEV_RANK = {"HIGH": 0, "MEDIUM": 1, "ELEVATED": 2, "NORMAL": 3}
+
+
+def _current_alerts() -> list[AlertItem]:
+    """Alerts are derived from the live severity engine, so they can never disagree with /tickers.
+
+    id = '<TICKER>-<SEVERITY>': a ticker escalating to a new severity raises a fresh alert,
+    and dismissing one does not suppress the other.
+    """
+    snap = build_universe()
+    active: list[AlertItem] = []
+    for t in snap.tickers:
+        if t.severity == "NORMAL":
+            continue
+        aid = f"{t.ticker}-{t.severity}"
+        existing = _known.get(aid)
+        alert = AlertItem(
+            id=aid,
+            ticker=t.ticker,
+            severity=t.severity,
+            reason=t.reason,
+            created_at=existing.created_at if existing else snap.as_of,
+        )
+        _known[aid] = alert
+        active.append(alert)
+    active.sort(key=lambda a: (_SEV_RANK[a.severity], a.ticker))
+    return active
+
+
+@router.get("", response_model=list[AlertItem])
+def list_alerts(_: str = Depends(verify_token)):
+    return [a for a in _current_alerts() if a.id not in _dismissed]
+
+
+@router.get("/history", response_model=list[dict])
+def alert_history(_: str = Depends(verify_token)):
+    current_ids = {a.id for a in _current_alerts()}
+    rows = []
+    for a in sorted(_known.values(), key=lambda a: a.created_at, reverse=True):
+        resolved = a.id in _dismissed or a.id not in current_ids
+        rows.append({
+            "id": a.id,
+            "ticker": a.ticker,
+            "severity": a.severity,
+            "reason": a.reason if len(a.reason) <= 60 else a.reason[:60] + "...",
+            "created_at": a.created_at,
+            "status": "Resolved" if resolved else "Active",
+        })
+    return rows
+
+
+@router.post("/{alert_id}/dismiss")
+def dismiss_alert(alert_id: str, _: str = Depends(verify_token)):
+    _current_alerts()
+    if alert_id not in _known:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    _dismissed.add(alert_id)
+    return {"success": True}
+
+
+===== backend/routers/analytics.py =====
+from fastapi import APIRouter, Depends
+
+from data.static import CALIBRATION, COVERAGE, DM_PER_TICKER, DM_SUMMARY, MODEL_METRICS
+from models.schemas import AnalyticsResponse
+from routers.auth import verify_token
+
+router = APIRouter(prefix="/api/v1/analytics", tags=["analytics"])
+
+
+@router.get("/all", response_model=AnalyticsResponse)
+def get_all_analytics(_: str = Depends(verify_token)):
+    """Single endpoint for all static analytics - the trends page fetches this once."""
+    return {
+        "model_metrics": MODEL_METRICS,
+        "coverage": COVERAGE,
+        "dm_summary": DM_SUMMARY,
+        "dm_per_ticker": DM_PER_TICKER,
+        "calibration": CALIBRATION,
+    }
+
+
+===== backend/routers/auth.py =====
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+
+from config import settings
+from models.schemas import LoginRequest, TokenResponse
+
+router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
+# auto_error=False so a missing header gives 401 (not FastAPI's default 403)
+security = HTTPBearer(auto_error=False)
+pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+# Single demo user - replace with a DB in production
+DEMO_USER = {
+    "email": settings.demo_email,
+    "hashed_password": pwd_ctx.hash(settings.demo_password),
+    "name": "Demo Analyst",
+}
+
+
+def create_token(email: str) -> str:
+    expire = datetime.now(timezone.utc) + timedelta(hours=settings.jwt_expire_hours)
+    return jwt.encode({"sub": email, "exp": expire}, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+
+
+def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> str:
+    if credentials is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        payload = jwt.decode(credentials.credentials, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    email = payload.get("sub")
+    if not email:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    return email
+
+
+@router.post("/login", response_model=TokenResponse)
+def login(body: LoginRequest):
+    if body.email != DEMO_USER["email"] or not pwd_ctx.verify(body.password, DEMO_USER["hashed_password"]):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    token = create_token(body.email)
+    return {"access_token": token, "user": {"email": body.email, "name": DEMO_USER["name"]}}
+
+
+@router.get("/me")
+def me(email: str = Depends(verify_token)):
+    return {"email": email, "name": DEMO_USER["name"]}
+
+
+===== backend/routers/history.py =====
+import math
+import random
+import zlib
+from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+
+from data.static import TICKERS
+from models.schemas import FanPoint, PricePoint, ZScorePoint
+from routers.auth import verify_token
+from services.finnhub_client import get_quote
+from services.ml_inference import get_vol_features, predict_ticker
+
+router = APIRouter(prefix="/api/v1/tickers", tags=["history"])
+
+
+def _last_trading_day() -> datetime:
+    d = datetime.now(timezone.utc).replace(tzinfo=None)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def _trading_days_ending(end: datetime, n: int) -> list[str]:
+    days, d = [], end
+    while len(days) < n:
+        if d.weekday() < 5:
+            days.append(d.strftime("%Y-%m-%d"))
+        d -= timedelta(days=1)
+    return list(reversed(days))
+
+
+def _rng(sym: str, salt: int = 0) -> random.Random:
+    # zlib.crc32 is stable across processes (built-in hash() on str is randomized)
+    return random.Random(zlib.crc32(sym.encode()) + salt)
+
+
+def _check(sym: str) -> str:
+    sym = sym.upper()
+    if sym not in TICKERS:
+        raise HTTPException(status_code=404, detail=f"Ticker {sym} not in universe")
+    return sym
+
+
+@router.get("/{symbol}/fan", response_model=list[FanPoint])
+def fan_chart(symbol: str, days: int = Query(60, ge=5, le=500), _: str = Depends(verify_token)):
+    sym = _check(symbol)
+    pred = predict_ticker(sym)
+    scale = pred["q50"] / 0.0121  # anchor to AAPL baseline
+    rng = _rng(sym)
+
+    def jit() -> float:  # +-3%, keeps q10 < q50 < q90
+        return 1 + (rng.random() - 0.5) * 0.06
+
+    out = []
+    for i, d in enumerate(_trading_days_ending(_last_trading_day(), days)):
+        out.append(FanPoint(
+            date=d,
+            actual_vol=round((0.0125 + 0.0035 * math.sin(i / 6) + (rng.random() - 0.5) * 0.001) * scale, 6),
+            q10=round(pred["q10"] * jit(), 6),
+            q50=round(pred["q50"] * jit(), 6),
+            q90=round(pred["q90"] * jit(), 6),
+            garch_vol=round(pred["q50"] * (1 + (rng.random() - 0.5) * 0.04), 6),
+        ))
+    return out
+
+
+@router.get("/{symbol}/price", response_model=list[PricePoint])
+def price_history(symbol: str, days: int = Query(252, ge=5, le=1000), _: str = Depends(verify_token)):
+    sym = _check(symbol)
+    base_price = get_quote(sym).get("c") or 100.0
+    dates = _trading_days_ending(_last_trading_day(), days)
+    rng = _rng(sym)
+    walk, acc = [], 0.0
+    for _step in dates:
+        acc += rng.gauss(0.0002, 0.012)
+        walk.append(acc)
+    last = walk[-1]
+    return [PricePoint(date=d, price=round(base_price * math.exp(walk[i] - last), 2)) for i, d in enumerate(dates)]
+
+
+@router.get("/{symbol}/zscore", response_model=list[ZScorePoint])
+def zscore_history(symbol: str, days: int = Query(20, ge=5, le=250), _: str = Depends(verify_token)):
+    sym = _check(symbol)
+    today_z = get_vol_features(sym)["z"]
+    dates = _trading_days_ending(_last_trading_day(), days)
+    rng = _rng(sym, 7)
+    out = []
+    for i, d in enumerate(dates):
+        if i == len(dates) - 1:
+            out.append(ZScorePoint(date=d, z=round(today_z, 2)))
+        else:
+            out.append(ZScorePoint(date=d, z=round(-0.4 + rng.random() * 2.2 + today_z * 0.25, 2)))
+    return out
+
+
+===== backend/routers/universe.py =====
+from datetime import datetime, time, timezone
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, HTTPException
+
+from data.static import TICKERS
+from models.schemas import TickerData, UniverseSnapshot
+from routers.auth import verify_token
+from services.cache import cache
+from services.finnhub_client import MOCK_QUOTES, get_quote
+from services.ml_inference import get_vol_features, predict_ticker
+from services.severity import compute_severity
+
+router = APIRouter(prefix="/api/v1", tags=["universe"])
+
+
+def is_market_open() -> bool:
+    """US regular session, Mon-Fri 09:30-16:00 ET (exchange holidays not modelled)."""
+    now = datetime.now(ZoneInfo("America/New_York"))
+    return now.weekday() < 5 and time(9, 30) <= now.time() < time(16, 0)
+
+
+def build_ticker_row(ticker: str, as_of: str) -> TickerData:
+    q = get_quote(ticker)
+    volume = q.get("v") or MOCK_QUOTES.get(ticker, {}).get("v", 0)  # Finnhub /quote has no volume
+    pred = predict_ticker(ticker)
+    vol = get_vol_features(ticker)
+    severity, reason = compute_severity(vol["gv"], pred["q50"], pred["q90"], vol["z"])
+    return TickerData(
+        ticker=ticker,
+        price=round(q.get("c", 0), 2),
+        change_pct=round(q.get("dp", 0), 2),
+        high=round(q.get("h", 0), 2),
+        low=round(q.get("l", 0), 2),
+        volume=int(volume),
+        rolling_vol=vol["rv"],
+        garch_vol=vol["gv"],
+        q10=pred["q10"],
+        q50=pred["q50"],
+        q90=pred["q90"],
+        volume_zscore=round(vol["z"], 4),
+        severity=severity,
+        reason=reason,
+        as_of=as_of,
+    )
+
+
+def build_universe() -> UniverseSnapshot:
+    """Shared by /tickers and /alerts so both see the same snapshot (15s cache)."""
+    cached = cache.get("universe", ttl=15)
+    if cached is not None:
+        return cached
+    as_of = datetime.now(timezone.utc).isoformat()
+    snap = UniverseSnapshot(
+        tickers=[build_ticker_row(t, as_of) for t in TICKERS],
+        as_of=as_of,
+        market_open=is_market_open(),
+    )
+    cache.set("universe", snap)
+    return snap
+
+
+@router.get("/tickers", response_model=UniverseSnapshot)
+def get_universe(_: str = Depends(verify_token)):
+    return build_universe()
+
+
+@router.get("/tickers/{symbol}", response_model=TickerData)
+def get_ticker(symbol: str, _: str = Depends(verify_token)):
+    sym = symbol.upper()
+    if sym not in TICKERS:
+        raise HTTPException(status_code=404, detail=f"Ticker {sym} not in universe")
+    return next(t for t in build_universe().tickers if t.ticker == sym)
+
+
+===== backend/services/__init__.py =====
+
+
+===== backend/services/cache.py =====
+import threading
+import time
+from typing import Any, Optional
+
+
+class TTLCache:
+    def __init__(self):
+        self._store: dict[str, tuple[Any, float]] = {}
+        self._lock = threading.Lock()
+
+    def get(self, key: str, ttl: float) -> Optional[Any]:
+        with self._lock:
+            item = self._store.get(key)
+            if item is None:
+                return None
+            value, ts = item
+            if time.monotonic() - ts < ttl:
+                return value
+            del self._store[key]
+            return None
+
+    def set(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._store[key] = (value, time.monotonic())
+
+
+cache = TTLCache()
+
+
+===== backend/services/finnhub_client.py =====
+import finnhub
+from config import settings
+from services.cache import cache
+
+# Mock data matching the frontend's hardcoded snapshot (for USE_MOCK_FINNHUB=true)
+MOCK_QUOTES = {
+    "AAPL":  {"c":182.43,"dp":1.23,"h":183.20,"l":180.10,"pc":180.22,"v":58432100},
+    "MSFT":  {"c":415.20,"dp":0.87,"h":417.50,"l":413.20,"pc":411.63,"v":22341000},
+    "GOOGL": {"c":172.85,"dp":-0.34,"h":174.10,"l":171.90,"pc":173.44,"v":19872000},
+    "NVDA":  {"c":875.30,"dp":2.91,"h":882.40,"l":864.10,"pc":850.50,"v":41253000},
+    "AMZN":  {"c":196.50,"dp":1.45,"h":198.20,"l":194.80,"pc":193.69,"v":31245000},
+    "TSLA":  {"c":248.70,"dp":3.82,"h":251.30,"l":241.20,"pc":239.57,"v":89234000},
+    "AMD":   {"c":162.40,"dp":2.18,"h":164.80,"l":159.20,"pc":158.95,"v":52341000},
+    "NFLX":  {"c":638.90,"dp":-1.12,"h":645.30,"l":635.40,"pc":646.11,"v":8923000},
+    "META":  {"c":503.20,"dp":0.64,"h":506.10,"l":500.80,"pc":500.00,"v":18234000},
+    "JPM":   {"c":198.40,"dp":0.32,"h":199.80,"l":197.10,"pc":197.77,"v":12341000},
+    "XOM":   {"c":114.20,"dp":-0.78,"h":115.40,"l":113.60,"pc":115.10,"v":14532000},
+    "PFE":   {"c":28.90,"dp":-1.34,"h":29.40,"l":28.60,"pc":29.29,"v":41234000},
+    "KO":    {"c":63.40,"dp":0.19,"h":63.80,"l":63.10,"pc":63.28,"v":9823000},
+    "WMT":   {"c":82.60,"dp":0.48,"h":83.10,"l":82.20,"pc":82.21,"v":7234000},
+    "DIS":   {"c":112.80,"dp":-0.56,"h":113.90,"l":112.10,"pc":113.43,"v":11234000},
+    "GME":   {"c":21.40,"dp":5.42,"h":22.10,"l":19.80,"pc":20.30,"v":73412000},
+    "COIN":  {"c":238.10,"dp":4.21,"h":241.80,"l":229.40,"pc":228.48,"v":18923000},
+    "PLTR":  {"c":42.30,"dp":3.14,"h":43.10,"l":40.80,"pc":41.01,"v":62341000},
+    "SPY":   {"c":591.20,"dp":0.43,"h":592.80,"l":589.40,"pc":588.66,"v":71234000},
+    "QQQ":   {"c":498.30,"dp":0.89,"h":500.10,"l":496.20,"pc":493.91,"v":43123000},
+}
+
+_client = (
+    None
+    if settings.use_mock_finnhub or not settings.finnhub_api_key
+    else finnhub.Client(api_key=settings.finnhub_api_key)
+)
+
+
+def get_quote(ticker: str) -> dict:
+    """Quote dict with Finnhub keys (c, dp, h, l, pc). Falls back to the mock snapshot on any failure.
+
+    NOTE: Finnhub's /quote has no volume field, so 'v' is only present in mock data.
+    """
+    t = ticker.upper()
+    if _client is None:
+        return MOCK_QUOTES.get(t, {})
+    cached = cache.get(f"quote:{t}", ttl=30)
+    if cached is not None:
+        return cached
+    try:
+        q = _client.quote(t)
+        if not q or not q.get("c"):
+            raise ValueError("empty quote")
+    except Exception as e:  # network, rate limit, bad key
+        print(f"[WARN] Finnhub quote failed for {t}: {e}. Using mock quote.")
+        return MOCK_QUOTES.get(t, {})
+    cache.set(f"quote:{t}", q)
+    return q
+
+
+===== backend/services/ml_inference.py =====
+import numpy as np
+import pandas as pd
+from config import settings
+from services.cache import cache
+
+FEATURE_COLS = ["log_return", "rolling_vol", "volume_zscore", "garch_vol"]
+LOOKBACK = 30
+
+_model = None
+_model_tried = False
+_master_df = None
+_df_tried = False
+
+# Fallback quantile forecasts when the model / parquet cache is unavailable
+MOCK_PRED = {"AAPL":(0.0089,0.0121,0.0198),"MSFT":(0.0081,0.0107,0.0179),"GOOGL":(0.0098,0.0139,0.0221),"NVDA":(0.0201,0.0298,0.0441),"AMZN":(0.0109,0.0158,0.0247),"TSLA":(0.0274,0.0389,0.0521),"AMD":(0.0187,0.0279,0.0418),"NFLX":(0.0143,0.0209,0.0312),"META":(0.0122,0.0181,0.0273),"JPM":(0.0071,0.0092,0.0148),"XOM":(0.0097,0.0138,0.0219),"PFE":(0.0081,0.0115,0.0183),"KO":(0.0047,0.0063,0.0098),"WMT":(0.0055,0.0076,0.0121),"DIS":(0.0103,0.0149,0.0234),"GME":(0.0381,0.0542,0.0712),"COIN":(0.0498,0.0701,0.0812),"PLTR":(0.0267,0.0384,0.0498),"SPY":(0.0053,0.0074,0.0118),"QQQ":(0.0071,0.0099,0.0158)}
+
+# Fallback realized vol / GARCH vol / volume z-score when master_df is unavailable
+MOCK_VOL = {
+    "AAPL":{"rv":0.0112,"gv":0.0118,"z":0.42},"MSFT":{"rv":0.0098,"gv":0.0103,"z":0.18},
+    "GOOGL":{"rv":0.0134,"gv":0.0141,"z":0.61},"NVDA":{"rv":0.0289,"gv":0.0312,"z":1.82},
+    "AMZN":{"rv":0.0156,"gv":0.0162,"z":0.73},"TSLA":{"rv":0.0398,"gv":0.0423,"z":2.34},
+    "AMD":{"rv":0.0278,"gv":0.0291,"z":1.67},"NFLX":{"rv":0.0201,"gv":0.0214,"z":0.29},
+    "META":{"rv":0.0178,"gv":0.0185,"z":0.54},"JPM":{"rv":0.0089,"gv":0.0094,"z":0.11},
+    "XOM":{"rv":0.0134,"gv":0.0141,"z":0.44},"PFE":{"rv":0.0112,"gv":0.0118,"z":0.87},
+    "KO":{"rv":0.0061,"gv":0.0064,"z":-0.23},"WMT":{"rv":0.0073,"gv":0.0078,"z":0.12},
+    "DIS":{"rv":0.0145,"gv":0.0152,"z":0.38},"GME":{"rv":0.0612,"gv":0.0589,"z":2.18},
+    "COIN":{"rv":0.0712,"gv":0.0798,"z":3.84},"PLTR":{"rv":0.0389,"gv":0.0412,"z":2.71},
+    "SPY":{"rv":0.0071,"gv":0.0075,"z":0.31},"QQQ":{"rv":0.0098,"gv":0.0102,"z":0.47},
+}
+
+
+def _load_model():
+    global _model, _model_tried
+    if _model_tried:
+        return _model
+    _model_tried = True
+    path = settings.ml_model_file
+    if not path.exists():
+        print(f"[WARN] ML model not found at {path}. Using mock predictions.")
+        return None
+    try:
+        import tensorflow as tf
+        # compile=False: inference only, so the custom PinballLoss is not needed
+        _model = tf.keras.models.load_model(str(path), compile=False)
+    except Exception as e:
+        print(f"[WARN] Could not load ML model: {e}. Using mock predictions.")
+        _model = None
+    return _model
+
+
+def _load_df():
+    global _master_df, _df_tried
+    if _df_tried:
+        return _master_df
+    _df_tried = True
+    path = settings.cache_file
+    if path.exists():
+        try:
+            _master_df = pd.read_parquet(str(path))
+        except Exception as e:
+            print(f"[WARN] Could not read {path}: {e}")
+    else:
+        print(f"[WARN] Feature cache not found at {path}. Using mock features.")
+    return _master_df
+
+
+def _ticker_frame(ticker: str):
+    df = _load_df()
+    if df is None or "ticker" not in df.columns:
+        return None
+    t = df[df["ticker"] == ticker.upper()].sort_index()
+    return t if len(t) else None
+
+
+def get_vol_features(ticker: str) -> dict:
+    """Latest {rv, gv, z} for a ticker - from master_df if present, else mock values."""
+    t = ticker.upper()
+    tdf = _ticker_frame(t)
+    if tdf is not None and all(c in tdf.columns for c in ("rolling_vol", "garch_vol", "volume_zscore")):
+        last = tdf.iloc[-1]
+        return {"rv": float(last["rolling_vol"]), "gv": float(last["garch_vol"]), "z": float(last["volume_zscore"])}
+    return MOCK_VOL.get(t, {"rv": 0.015, "gv": 0.016, "z": 0.5})
+
+
+def predict_ticker(ticker: str) -> dict:
+    """Returns {q10, q50, q90}. Falls back to mock if the model or data is unavailable."""
+    t = ticker.upper()
+    cached = cache.get(f"pred:{t}", ttl=300)
+    if cached is not None:
+        return cached
+
+    model = _load_model()
+    tdf = _ticker_frame(t)
+    if model is None or tdf is None or len(tdf) < LOOKBACK:
+        q10, q50, q90 = MOCK_PRED.get(t, (0.01, 0.015, 0.025))
+        result = {"q10": q10, "q50": q50, "q90": q90}
+        cache.set(f"pred:{t}", result)
+        return result
+
+    X = tdf[FEATURE_COLS].tail(LOOKBACK).values.astype(np.float32).reshape(1, LOOKBACK, len(FEATURE_COLS))
+    pred = np.sort(model.predict(X, verbose=0)[0][:3])  # sort guards against quantile crossing
+    result = {"q10": round(float(pred[0]), 6), "q50": round(float(pred[1]), 6), "q90": round(float(pred[2]), 6)}
+    cache.set(f"pred:{t}", result)
+    return result
+
+
+===== backend/services/severity.py =====
+# EXACT thresholds - these are the source of truth.
+# Frontend must NOT re-implement this logic.
+ZSCORE_ELEVATED = 1.5
+ZSCORE_HIGH_VOL = 2.0
+
+
+def compute_severity(garch_vol: float, q50: float, q90: float, volume_zscore: float) -> tuple[str, str]:
+    """Returns (severity, reason). Evaluation order matters - first match wins.
+
+    HIGH:     garch_vol >= q90
+    MEDIUM:   garch_vol > q50 AND volume_zscore >= ZSCORE_HIGH_VOL
+    ELEVATED: volume_zscore >= ZSCORE_ELEVATED (regardless of vol)
+    NORMAL:   everything else
+    """
+    gv = round(garch_vol, 6)
+    q9 = round(q90, 6)
+    q5 = round(q50, 6)
+    z = round(volume_zscore, 4)
+    if gv >= q9:
+        return 'HIGH', f'GARCH Vol ({gv:.4f}) at or above Q90 ceiling ({q9:.4f})'
+    if gv > q5 and z >= ZSCORE_HIGH_VOL:
+        return 'MEDIUM', f'Elevated vol + volume spike (Z={z:.2f}σ). GARCH Vol crossed Q50.'
+    if z >= ZSCORE_ELEVATED:
+        return 'ELEVATED', f'Unusual volume participation (Z={z:.2f}σ)'
+    return 'NORMAL', 'All metrics within baseline'
+
+
+===== frontend/README.md =====
+# Volatility Analyzer frontend (Next.js 14)
+...
+-> uses the FastAPI backend (login demo@volatilityanalyzer.com / pwd: analyzer2026)
+
+Run from this folder:
+
+    npm install
+    npm run dev          # http://localhost:3000
+
+`.env.local`
+- `NEXT_PUBLIC_USE_MOCK=false` + `NEXT_PUBLIC_API_URL=http://localhost:8000` -> uses the FastAPI backend (login demo@volascope.com / volascope2026)
+- `NEXT_PUBLIC_USE_MOCK=true` -> no backend needed; any email/password signs in
+
+Restart `npm run dev` after editing `.env.local`.
+
+
+===== frontend/next-env.d.ts =====
+/// <reference types="next" />
+/// <reference types="next/image-types/global" />
+
+// NOTE: This file should not be edited
+// see https://nextjs.org/docs/app/building-your-application/configuring/typescript for more information.
+
+
+===== frontend/next.config.mjs =====
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+  eslint: { ignoreDuringBuilds: true },
+}
+export default nextConfig
+
+
+===== frontend/package.json =====
+{
+  "name": "volatility-analyzer",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "axios": "^1.7.0",
+    "next": "14.2.15",
+    "react": "^18",
+    "react-dom": "^18",
+    "recharts": "^2.12.7",
+    "swr": "^2.2.5",
+    "zustand": "^4.5.5"
+  },
+  "devDependencies": {
+    "@types/node": "^20",
+    "@types/react": "^18",
+    "@types/react-dom": "^18",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.47",
+    "tailwindcss": "^3.4.13",
+    "typescript": "^5"
+  }
+}
+
+
+===== frontend/postcss.config.js =====
+module.exports = {
+  plugins: { tailwindcss: {}, autoprefixer: {} },
+}
+
+
+===== frontend/src/app/(auth)/login/page.tsx =====
+'use client'
+import { useState } from 'react'
+import { useRouter } from 'next/navigation'
+import { api } from '@/lib/api'
+import { useAuthStore } from '@/store/authStore'
+
+// ASSUMPTION: styling is generic Tailwind - merge the form logic into your existing markup if you prefer.
+export default function LoginPage() {
+  const router = useRouter()
+  const login = useAuthStore((s) => s.login)
+  const [email, setEmail] = useState('demo@volatilityanalyzer.com')
+  const [password, setPassword] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setLoading(true)
+    setError('')
+    try {
+      if (process.env.NEXT_PUBLIC_USE_MOCK === 'true') {
+        login(email, 'mock-token', 'Demo Analyst') // no backend in mock mode
+        router.replace('/')
+        return
+      }
+      const res = await api.login(email, password)
+      login(res.data.user.email, res.data.access_token, res.data.user.name)
+      router.replace('/')
+    } catch (err: any) {
+      setError(err?.response?.data?.detail ?? 'Could not reach the server')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <main className="flex min-h-screen items-center justify-center p-4">
+      <form onSubmit={handleSubmit} className="w-full max-w-sm space-y-4 rounded-xl border border-white/10 p-6">
+        <h1 className="text-xl font-semibold">VolaScope</h1>
+        <input
+          type="email" required value={email} onChange={(e) => setEmail(e.target.value)}
+          placeholder="Email" autoComplete="username"
+          className="w-full rounded-md border border-white/10 bg-transparent px-3 py-2"
+        />
+        <input
+          type="password" required value={password} onChange={(e) => setPassword(e.target.value)}
+          placeholder="Password" autoComplete="current-password"
+          className="w-full rounded-md border border-white/10 bg-transparent px-3 py-2"
+        />
+        <button
+          type="submit" disabled={loading}
+          className="w-full rounded-md bg-blue-600 px-3 py-2 font-medium text-white disabled:opacity-50"
+        >
+          {loading ? 'Signing in…' : 'Sign in'}
+        </button>
+        {error && <p className="text-sm text-red-400" role="alert">{error}</p>}
+      </form>
+    </main>
+  )
+}
+
+
+===== frontend/src/app/(dashboard)/alerts/loading.tsx =====
+import { Skeleton } from "@/components/ui/skeleton"
+
+export default function Loading() {
+  return (
+    <div className="space-y-4 p-4">
+      <Skeleton className="h-10 w-1/3" />
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <Skeleton className="h-24" /><Skeleton className="h-24" />
+        <Skeleton className="h-24" /><Skeleton className="h-24" />
+      </div>
+      <Skeleton className="h-72 w-full rounded-xl" />
+    </div>
+  )
+}
+
+
+===== frontend/src/app/(dashboard)/alerts/page.tsx =====
+import { AlertFeed } from '@/components/alerts/AlertFeed'
+import { AlertHistory } from '@/components/alerts/AlertHistory'
+
+export default function AlertsPage() {
+  return (
+    <>
+      <h1 className="text-xl font-semibold">Alerts</h1>
+      <AlertFeed />
+      <AlertHistory />
+    </>
+  )
+}
+
+
+===== frontend/src/app/(dashboard)/layout.tsx =====
+'use client'
+import { useEffect } from 'react'
+import { useRouter } from 'next/navigation'
+import { useAuthStore } from '@/store/authStore'
+import { Sidebar } from '@/components/Sidebar'
+import { Topbar } from '@/components/Topbar'
+
+export default function DashboardLayout({ children }: { children: React.ReactNode }) {
+  const router = useRouter()
+  const hasHydrated = useAuthStore((s) => s.hasHydrated)
+  const user = useAuthStore((s) => s.user)
+
+  useEffect(() => {
+    if (hasHydrated && !user) {
+      useAuthStore.getState().logout() // clears the session cookie so middleware does not bounce us back
+      router.replace('/login')
+    }
+  }, [hasHydrated, user, router])
+
+  // Wait for the persisted session to load (avoids a flash and hydration mismatches)
+  if (!hasHydrated || !user) return <div className="min-h-screen" />
+
+  return (
+    <div className="flex min-h-screen">
+      <Sidebar />
+      <div className="flex min-w-0 flex-1 flex-col">
+        <Topbar />
+        <main className="flex-1 space-y-4 p-4">{children}</main>
+      </div>
+    </div>
+  )
+}
+
+
+===== frontend/src/app/(dashboard)/loading.tsx =====
+import { Skeleton } from "@/components/ui/skeleton"
+
+export default function Loading() {
+  return (
+    <div className="space-y-4 p-4">
+      <Skeleton className="h-10 w-1/3" />
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <Skeleton className="h-24" /><Skeleton className="h-24" />
+        <Skeleton className="h-24" /><Skeleton className="h-24" />
+      </div>
+      <Skeleton className="h-72 w-full rounded-xl" />
+    </div>
+  )
+}
+
+
+===== frontend/src/app/(dashboard)/page.tsx =====
+import { KPICards } from '@/components/dashboard/KPICards'
+import { TickerBanner } from '@/components/dashboard/TickerBanner'
+import { VolatilityHeatmap } from '@/components/dashboard/VolatilityHeatmap'
+import { TopRiskPanel } from '@/components/dashboard/TopRiskPanel'
+
+export default function DashboardPage() {
+  return (
+    <>
+      <TickerBanner />
+      <KPICards />
+      <div className="grid gap-4 lg:grid-cols-3">
+        <div className="lg:col-span-2"><VolatilityHeatmap /></div>
+        <TopRiskPanel />
+      </div>
+    </>
+  )
+}
+
+
+===== frontend/src/app/(dashboard)/stocks/[ticker]/loading.tsx =====
+import { Skeleton } from "@/components/ui/skeleton"
+
+export default function Loading() {
+  return (
+    <div className="space-y-4 p-4">
+      <Skeleton className="h-10 w-1/3" />
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <Skeleton className="h-24" /><Skeleton className="h-24" />
+        <Skeleton className="h-24" /><Skeleton className="h-24" />
+      </div>
+      <Skeleton className="h-72 w-full rounded-xl" />
+    </div>
+  )
+}
+
+
+===== frontend/src/app/(dashboard)/stocks/[ticker]/page.tsx =====
+import { StockDetail } from '@/components/stock-detail/StockDetail'
+
+export const dynamic = 'force-dynamic'
+
+export default function StockPage({ params }: { params: { ticker: string } }) {
+  return <StockDetail symbol={params.ticker.toUpperCase()} />
+}
+
+
+===== frontend/src/app/(dashboard)/stocks/loading.tsx =====
+import { Skeleton } from "@/components/ui/skeleton"
+
+export default function Loading() {
+  return (
+    <div className="space-y-4 p-4">
+      <Skeleton className="h-10 w-1/3" />
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <Skeleton className="h-24" /><Skeleton className="h-24" />
+        <Skeleton className="h-24" /><Skeleton className="h-24" />
+      </div>
+      <Skeleton className="h-72 w-full rounded-xl" />
+    </div>
+  )
+}
+
+
+===== frontend/src/app/(dashboard)/stocks/page.tsx =====
+import { StockScreenerTable } from '@/components/stocks/StockScreenerTable'
+
+export default function StocksPage() {
+  return (
+    <>
+      <h1 className="text-xl font-semibold">Stock screener</h1>
+      <StockScreenerTable />
+    </>
+  )
+}
+
+
+===== frontend/src/app/(dashboard)/trends/TrendsView.tsx =====
+'use client'
+import { useAnalytics } from '@/lib/hooks'
+import { ModelComparisonChart } from '@/components/trends/ModelComparisonChart'
+import { CoverageComparison } from '@/components/trends/CoverageComparison'
+import { DMTestTable } from '@/components/trends/DMTestTable'
+import { CalibrationCurve } from '@/components/trends/CalibrationCurve'
+
+export function TrendsView() {
+  const { coverage, dmSummary } = useAnalytics()
+  return (
+    <>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <ModelComparisonChart />
+        <CoverageComparison coverage={coverage} dmSummary={dmSummary} />
+      </div>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <CalibrationCurve />
+        <DMTestTable />
+      </div>
+    </>
+  )
+}
+
+
+===== frontend/src/app/(dashboard)/trends/loading.tsx =====
+import { Skeleton } from "@/components/ui/skeleton"
+
+export default function Loading() {
+  return (
+    <div className="space-y-4 p-4">
+      <Skeleton className="h-10 w-1/3" />
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <Skeleton className="h-24" /><Skeleton className="h-24" />
+        <Skeleton className="h-24" /><Skeleton className="h-24" />
+      </div>
+      <Skeleton className="h-72 w-full rounded-xl" />
+    </div>
+  )
+}
+
+
+===== frontend/src/app/(dashboard)/trends/page.tsx =====
+import { TrendsView } from './TrendsView'
+
+export default function TrendsPage() {
+  return (
+    <>
+      <h1 className="text-xl font-semibold">Model trends</h1>
+      <TrendsView />
+    </>
+  )
+}
+
+
+===== frontend/src/app/globals.css =====
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; }
+html, body { background: #0b0f17; color: #e5e7eb; }
+body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+.recharts-tooltip-wrapper { outline: none; }
+
+
+===== frontend/src/app/layout.tsx =====
+import type { Metadata } from 'next'
+import '/Users/sambit_03/Desktop/Finance App/frontend/src/app/globals.css'
+import { Providers } from './providers'
+
+export const metadata: Metadata = { title: 'Volatility Analyzer', description: 'Volatility forecasting dashboard' }
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en">
+      <body>
+        <Providers>{children}</Providers>
+      </body>
+    </html>
+  )
+}
+
+
+===== frontend/src/app/providers.tsx =====
+'use client'
+import { SWRConfig } from 'swr'
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  return (
+    <SWRConfig value={{ revalidateOnFocus: false, shouldRetryOnError: false }}>
+      {children}
+    </SWRConfig>
+  )
+}
+
+
+===== frontend/src/components/Sidebar.tsx =====
+'use client'
+import Link from 'next/link'
+import { usePathname } from 'next/navigation'
+import { cn } from '@/lib/utils'
+
+const NAV = [
+  { href: '/', label: 'Dashboard' },
+  { href: '/stocks', label: 'Stocks' },
+  { href: '/alerts', label: 'Alerts' },
+  { href: '/trends', label: 'Model Trends' },
+]
+
+export function Sidebar() {
+  const pathname = usePathname()
+  return (
+    <aside className="hidden w-52 shrink-0 border-r border-white/10 p-4 md:block">
+      <div className="mb-6 text-base font-bold tracking-tight">Volatility Analyzer</div>
+      <nav className="space-y-1">
+        {NAV.map((n) => {
+          const active = n.href === '/' ? pathname === '/' : pathname.startsWith(n.href)
+          return (
+            <Link
+              key={n.href}
+              href={n.href}
+              className={cn(
+                'block rounded-md px-3 py-2 text-sm',
+                active ? 'bg-blue-600/20 text-blue-300' : 'text-gray-400 hover:bg-white/5 hover:text-gray-200',
+              )}
+            >
+              {n.label}
+            </Link>
+          )
+        })}
+      </nav>
+    </aside>
+  )
+}
+
+
+===== frontend/src/components/Topbar.tsx =====
+'use client'
+import { useRouter } from 'next/navigation'
+import { useUniverse } from '@/lib/hooks'
+import { fmtTimestamp } from '@/lib/utils'
+import { useAuthStore } from '@/store/authStore'
+
+export function Topbar() {
+  const router = useRouter()
+  const { marketOpen, asOf } = useUniverse()
+  const user = useAuthStore((s) => s.user)
+  const logout = useAuthStore((s) => s.logout)
+
+  return (
+    <header className="flex items-center justify-between border-b border-white/10 px-4 py-3 text-sm">
+      <div className="flex items-center gap-4">
+        <span className={marketOpen ? 'text-emerald-400' : 'text-gray-500'}>
+          {marketOpen ? '● Market Open' : '○ Market Closed'}
+        </span>
+        <span className="text-xs text-gray-500">
+          Last updated: {asOf ? fmtTimestamp(asOf) : 'Updating...'}
+        </span>
+      </div>
+      <div className="flex items-center gap-3">
+        <span className="text-gray-400">{user?.name ?? user?.email}</span>
+        <button
+          onClick={() => { logout(); router.replace('/login') }}
+          className="rounded-md border border-white/10 px-3 py-1 text-gray-300 hover:bg-white/5"
+        >
+          Sign out
+        </button>
+      </div>
+    </header>
+  )
+}
+
+
+===== frontend/src/components/alerts/AlertFeed.tsx =====
+'use client'
+import Link from 'next/link'
+import { useAlerts } from '@/lib/hooks'
+import { Card } from '@/components/ui/Card'
+import { DataState } from '@/components/ui/DataState'
+import { SeverityBadge } from '@/components/ui/SeverityBadge'
+import { fmtTimestamp } from '@/lib/utils'
+
+export function AlertFeed() {
+  const { alerts, isLoading, error, dismiss } = useAlerts()
+  return (
+    <Card title="Live alerts" subtitle="Generated by the severity engine; dismiss to clear">
+      <DataState isLoading={isLoading} error={error} className="h-48 w-full">
+        {alerts.length === 0 ? (
+          <p className="py-6 text-center text-sm text-gray-500">No active alerts.</p>
+        ) : (
+          <ul className="space-y-2">
+            {alerts.map((a) => (
+              <li key={a.id} className="flex items-start justify-between gap-3 rounded-lg border border-white/10 p-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <Link href={`/stocks/${a.ticker}`} className="font-medium hover:underline">{a.ticker}</Link>
+                    <SeverityBadge severity={a.severity} />
+                    <span className="text-xs text-gray-500">{fmtTimestamp(a.created_at)}</span>
+                  </div>
+                  <p className="mt-1 text-sm text-gray-400">{a.reason}</p>
+                </div>
+                <button
+                  onClick={() => { dismiss(a.id).catch(() => {}) }}
+                  className="shrink-0 rounded-md border border-white/10 px-2 py-1 text-xs text-gray-300 hover:bg-white/5"
+                >
+                  Dismiss
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </DataState>
+    </Card>
+  )
+}
+
+
+===== frontend/src/components/alerts/AlertHistory.tsx =====
+'use client'
+import { useAlertHistory } from '@/lib/hooks'
+import { Card } from '@/components/ui/Card'
+import { DataState } from '@/components/ui/DataState'
+import { SeverityBadge } from '@/components/ui/SeverityBadge'
+import { fmtTimestamp } from '@/lib/utils'
+
+export function AlertHistory() {
+  const { history, isLoading, error } = useAlertHistory()
+  return (
+    <Card title="Alert history" subtitle="Every alert raised since the backend started">
+      <DataState isLoading={isLoading} error={error} className="h-48 w-full">
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-white/10 text-left text-xs text-gray-500">
+                <th className="px-2 py-2 font-medium">Time</th>
+                <th className="px-2 py-2 font-medium">Ticker</th>
+                <th className="px-2 py-2 font-medium">Severity</th>
+                <th className="px-2 py-2 font-medium">Reason</th>
+                <th className="px-2 py-2 font-medium">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {history.map((h) => (
+                <tr key={h.id} className="border-b border-white/5">
+                  <td className="px-2 py-2 text-gray-400">{fmtTimestamp(h.created_at)}</td>
+                  <td className="px-2 py-2 font-medium">{h.ticker}</td>
+                  <td className="px-2 py-2"><SeverityBadge severity={h.severity} /></td>
+                  <td className="px-2 py-2 text-gray-400">{h.reason}</td>
+                  <td className="px-2 py-2 text-gray-400">{h.status}</td>
+                </tr>
+              ))}
+              {history.length === 0 && (
+                <tr><td colSpan={5} className="px-2 py-6 text-center text-gray-500">No alerts yet.</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </DataState>
+    </Card>
+  )
+}
+
+
+===== frontend/src/components/dashboard/KPICards.tsx =====
+'use client'
+import { useAlerts, useAnalytics, useUniverse } from '@/lib/hooks'
+import { Card } from '@/components/ui/Card'
+import { Skeleton } from '@/components/ui/skeleton'
+
+export function KPICards() {
+  const { tickers, isLoading, error } = useUniverse()
+  const { alerts } = useAlerts()
+  const { coverage } = useAnalytics()
+
+  if (isLoading) return <Skeleton className="h-24 w-full rounded-xl" />
+  if (error) return <div className="p-4 text-red-400">Failed to load data. Is the backend running?</div>
+
+  const count = (sev: string) => tickers.filter((t) => t.severity === sev).length
+  const cards = [
+    { label: 'Tickers monitored', value: String(tickers.length), sub: 'Equity + ETF universe' },
+    { label: 'High-risk tickers', value: String(count('HIGH')), sub: `${count('MEDIUM')} medium · ${count('ELEVATED')} elevated` },
+    { label: 'Active alerts', value: String(alerts.length), sub: 'Not yet dismissed' },
+    { label: 'Hybrid Q10–Q90 coverage', value: `${coverage.hybrid.toFixed(1)}%`, sub: `Target ${coverage.target}% · baseline ${coverage.baseline.toFixed(1)}%` },
+  ]
+  return (
+    <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+      {cards.map((c) => (
+        <Card key={c.label}>
+          <div className="text-xs text-gray-500">{c.label}</div>
+          <div className="mt-1 text-2xl font-semibold">{c.value}</div>
+          <div className="mt-1 text-xs text-gray-500">{c.sub}</div>
+        </Card>
+      ))}
+    </div>
+  )
+}
+
+
+===== frontend/src/components/dashboard/TickerBanner.tsx =====
+'use client'
+import Link from 'next/link'
+import { useUniverse } from '@/lib/hooks'
+import { fmtPct, fmtPrice } from '@/lib/utils'
+
+export function TickerBanner() {
+  const { tickers, isLoading } = useUniverse()
+  if (isLoading || tickers.length === 0) return null
+  return (
+    <div className="flex gap-6 overflow-x-auto rounded-xl border border-white/10 bg-white/[0.03] px-4 py-2 text-sm">
+      {tickers.map((t) => (
+        <Link key={t.ticker} href={`/stocks/${t.ticker}`} className="flex shrink-0 items-center gap-2 hover:opacity-80">
+          <span className="font-medium">{t.ticker}</span>
+          <span className="text-gray-400">{fmtPrice(t.price)}</span>
+          <span className={t.change_pct >= 0 ? 'text-emerald-400' : 'text-red-400'}>{fmtPct(t.change_pct)}</span>
+        </Link>
+      ))}
+    </div>
+  )
+}
+
+
+===== frontend/src/components/dashboard/TopRiskPanel.tsx =====
+'use client'
+import Link from 'next/link'
+import { useAlerts, useUniverse } from '@/lib/hooks'
+import { Card } from '@/components/ui/Card'
+import { DataState } from '@/components/ui/DataState'
+import { SeverityBadge } from '@/components/ui/SeverityBadge'
+import { fmtTimestamp, fmtVol } from '@/lib/utils'
+
+export function TopRiskPanel() {
+  const { tickers, isLoading, error } = useUniverse()
+  const { alerts } = useAlerts()
+  // Rank by how close GARCH vol is to the Q90 ceiling (1.0 = at the ceiling)
+  const top = [...tickers].sort((a, b) => b.garch_vol / b.q90 - a.garch_vol / a.q90).slice(0, 5)
+
+  return (
+    <Card title="Top risk" subtitle="Closest to their Q90 volatility ceiling">
+      <DataState isLoading={isLoading} error={error} className="h-56 w-full">
+        <ul className="divide-y divide-white/5">
+          {top.map((t) => (
+            <li key={t.ticker} className="flex items-center justify-between py-2 text-sm">
+              <Link href={`/stocks/${t.ticker}`} className="font-medium hover:underline">{t.ticker}</Link>
+              <span className="text-gray-400">
+                {fmtVol(t.garch_vol)} / {fmtVol(t.q90)} ({Math.round((t.garch_vol / t.q90) * 100)}%)
+              </span>
+              <SeverityBadge severity={t.severity} />
+            </li>
+          ))}
+        </ul>
+        {alerts.length > 0 && (
+          <div className="mt-4 border-t border-white/10 pt-3">
+            <div className="mb-1 text-xs text-gray-500">Latest alerts</div>
+            {alerts.slice(0, 3).map((a) => (
+              <div key={a.id} className="flex justify-between py-1 text-xs text-gray-400">
+                <span>{a.ticker} · {a.severity.toLowerCase()}</span>
+                <span>{fmtTimestamp(a.created_at)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </DataState>
+    </Card>
+  )
+}
+
+
+===== frontend/src/components/dashboard/VolatilityHeatmap.tsx =====
+'use client'
+import Link from 'next/link'
+import { useUniverse } from '@/lib/hooks'
+import { Card } from '@/components/ui/Card'
+import { DataState } from '@/components/ui/DataState'
+import { SEVERITY_STYLES, cn, fmtVol } from '@/lib/utils'
+
+export function VolatilityHeatmap() {
+  const { tickers, isLoading, error } = useUniverse()
+  return (
+    <Card title="Volatility heatmap" subtitle="GARCH conditional volatility, coloured by severity">
+      <DataState isLoading={isLoading} error={error} className="h-56 w-full">
+        <div className="grid grid-cols-4 gap-2 sm:grid-cols-5">
+          {tickers.map((t) => (
+            <Link
+              key={t.ticker}
+              href={`/stocks/${t.ticker}`}
+              className={cn('rounded-lg border p-2 text-center hover:brightness-125', SEVERITY_STYLES[t.severity].tile)}
+              title={t.reason}
+            >
+              <div className="text-sm font-semibold">{t.ticker}</div>
+              <div className="text-xs text-gray-300">{fmtVol(t.garch_vol)}</div>
+            </Link>
+          ))}
+        </div>
+      </DataState>
+    </Card>
+  )
+}
+
+
+===== frontend/src/components/stock-detail/FanChart.tsx =====
+'use client'
+import { Area, CartesianGrid, ComposedChart, Legend, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { useFanChart } from '@/lib/hooks'
+import { axisProps, chartColors, tooltipStyle } from '@/lib/chartTheme'
+import { fmtVol } from '@/lib/utils'
+import { Card } from '@/components/ui/Card'
+import { DataState } from '@/components/ui/DataState'
+
+export function FanChart({ symbol }: { symbol: string }) {
+  const { fan, isLoading, error } = useFanChart(symbol)
+  const data = fan.map((p) => ({ ...p, band: [p.q10, p.q90] as [number, number] }))
+  return (
+    <Card title="Volatility forecast fan" subtitle="Q10–Q90 band, Q50, GARCH and realised volatility">
+      <DataState isLoading={isLoading} error={error} className="h-72 w-full">
+        <div className="h-72">
+          <ResponsiveContainer width="100%" height="100%">
+            <ComposedChart data={data}>
+              <CartesianGrid stroke={chartColors.grid} vertical={false} />
+              <XAxis dataKey="date" {...axisProps} minTickGap={32} />
+              <YAxis {...axisProps} tickFormatter={(v: number) => fmtVol(v)} width={52} />
+              <Tooltip {...tooltipStyle} formatter={(v) => (Array.isArray(v) ? `${fmtVol(Number(v[0]))} – ${fmtVol(Number(v[1]))}` : fmtVol(Number(v)))} />
+              <Legend wrapperStyle={{ fontSize: 12 }} />
+              <Area dataKey="band" name="Q10–Q90" stroke="none" fill={chartColors.band} fillOpacity={0.2} />
+              <Line dataKey="q50" name="Q50" stroke={chartColors.q50} dot={false} strokeWidth={1.5} />
+              <Line dataKey="garch_vol" name="GARCH" stroke={chartColors.garch} dot={false} strokeWidth={1.5} />
+              <Line dataKey="actual_vol" name="Realised" stroke={chartColors.actual} dot={false} strokeWidth={1.5} />
+            </ComposedChart>
+          </ResponsiveContainer>
+        </div>
+      </DataState>
+    </Card>
+  )
+}
+
+
+===== frontend/src/components/stock-detail/PriceTrendChart.tsx =====
+'use client'
+import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { usePriceHistory } from '@/lib/hooks'
+import { axisProps, chartColors, tooltipStyle } from '@/lib/chartTheme'
+import { fmtPrice } from '@/lib/utils'
+import { Card } from '@/components/ui/Card'
+import { DataState } from '@/components/ui/DataState'
+
+export function PriceTrendChart({ symbol }: { symbol: string }) {
+  const { prices, isLoading, error } = usePriceHistory(symbol)
+  return (
+    <Card title="Price trend" subtitle="Last 252 trading days (synthetic history, anchored to the live quote)">
+      <DataState isLoading={isLoading} error={error} className="h-64 w-full">
+        <div className="h-64">
+          <ResponsiveContainer width="100%" height="100%">
+            <AreaChart data={prices}>
+              <CartesianGrid stroke={chartColors.grid} vertical={false} />
+              <XAxis dataKey="date" {...axisProps} minTickGap={48} />
+              <YAxis {...axisProps} domain={['auto', 'auto']} tickFormatter={(v: number) => `$${v.toFixed(0)}`} width={52} />
+              <Tooltip {...tooltipStyle} formatter={(v) => fmtPrice(Number(v))} />
+              <Area dataKey="price" name="Price" stroke={chartColors.price} fill={chartColors.price} fillOpacity={0.12} dot={false} strokeWidth={1.5} />
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
+      </DataState>
+    </Card>
+  )
+}
+
+
+===== frontend/src/components/stock-detail/RiskGauge.tsx =====
+import { fmtVol } from '@/lib/utils'
+
+// Server-safe: props only. Shows where today's GARCH vol sits against the model's Q10/Q50/Q90 forecast.
+export function RiskGauge({ value, q10, q50, q90 }: { value: number; q10: number; q50: number; q90: number }) {
+  const max = Math.max(value, q90) * 1.15
+  const pos = (v: number) => `${Math.min(100, (v / max) * 100)}%`
+  return (
+    <div>
+      <div className="relative h-3 overflow-hidden rounded-full bg-white/10">
+        <div className="absolute inset-y-0 left-0 bg-emerald-500/60" style={{ width: pos(q50) }} />
+        <div className="absolute inset-y-0 bg-amber-500/60" style={{ left: pos(q50), width: `calc(${pos(q90)} - ${pos(q50)})` }} />
+        <div className="absolute inset-y-0 bg-red-500/60" style={{ left: pos(q90), right: 0 }} />
+        <div className="absolute inset-y-0 w-1 bg-white" style={{ left: `calc(${pos(value)} - 2px)` }} />
+      </div>
+      <div className="mt-2 flex justify-between text-xs text-gray-500">
+        <span>Q10 {fmtVol(q10)}</span>
+        <span>Q50 {fmtVol(q50)}</span>
+        <span>Q90 {fmtVol(q90)}</span>
+      </div>
+      <div className="mt-1 text-xs text-gray-400">GARCH vol now: {fmtVol(value)}</div>
+    </div>
+  )
+}
+
+
+===== frontend/src/components/stock-detail/StockDetail.tsx =====
+'use client'
+import Link from 'next/link'
+import { useTicker } from '@/lib/hooks'
+import { Card } from '@/components/ui/Card'
+import { Skeleton } from '@/components/ui/skeleton'
+import { SeverityBadge } from '@/components/ui/SeverityBadge'
+import { cn, fmtCompact, fmtPct, fmtPrice, fmtVol, fmtZ } from '@/lib/utils'
+import { RiskGauge } from './RiskGauge'
+import { FanChart } from './FanChart'
+import { PriceTrendChart } from './PriceTrendChart'
+import { VolumeZscoreChart } from './VolumeZscoreChart'
+
+export function StockDetail({ symbol }: { symbol: string }) {
+  const { ticker: t, isLoading, error } = useTicker(symbol)
+
+  if (isLoading) return <Skeleton className="h-40 w-full rounded-xl" />
+  if (error || !t) {
+    return (
+      <Card>
+        <p className="text-gray-300">Could not load {symbol}.</p>
+        <Link href="/stocks" className="mt-2 inline-block text-sm text-blue-400 hover:underline">← Back to stocks</Link>
+      </Card>
+    )
+  }
+
+  const stats = [
+    ['Day high', fmtPrice(t.high)], ['Day low', fmtPrice(t.low)], ['Volume', fmtCompact(t.volume)],
+    ['Realised vol', fmtVol(t.rolling_vol)], ['GARCH vol', fmtVol(t.garch_vol)], ['Volume Z', fmtZ(t.volume_zscore)],
+  ]
+
+  return (
+    <div className="space-y-4">
+      <Link href="/stocks" className="text-sm text-blue-400 hover:underline">← All stocks</Link>
+      <Card>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-bold">{t.ticker}</h1>
+            <div className="mt-1 flex items-baseline gap-3">
+              <span className="text-xl">{fmtPrice(t.price)}</span>
+              <span className={cn('text-sm', t.change_pct >= 0 ? 'text-emerald-400' : 'text-red-400')}>{fmtPct(t.change_pct)}</span>
+            </div>
+          </div>
+          <SeverityBadge severity={t.severity} />
+        </div>
+        <p className="mt-3 text-sm text-gray-400">{t.reason}</p>
+        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          {stats.map(([k, v]) => (
+            <div key={k}>
+              <div className="text-xs text-gray-500">{k}</div>
+              <div className="text-sm font-medium">{v}</div>
+            </div>
+          ))}
+        </div>
+      </Card>
+      <Card title="Risk gauge" subtitle="GARCH volatility vs the model's quantile forecast">
+        <RiskGauge value={t.garch_vol} q10={t.q10} q50={t.q50} q90={t.q90} />
+      </Card>
+      <FanChart symbol={t.ticker} />
+      <div className="grid gap-4 lg:grid-cols-2">
+        <PriceTrendChart symbol={t.ticker} />
+        <VolumeZscoreChart symbol={t.ticker} />
+      </div>
+    </div>
+  )
+}
+
+
+===== frontend/src/components/stock-detail/VolumeZscoreChart.tsx =====
+'use client'
+import { Bar, BarChart, CartesianGrid, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { useZscoreHistory } from '@/lib/hooks'
+import { axisProps, chartColors, tooltipStyle } from '@/lib/chartTheme'
+import { Card } from '@/components/ui/Card'
+import { DataState } from '@/components/ui/DataState'
+
+export function VolumeZscoreChart({ symbol }: { symbol: string }) {
+  const { zscores, isLoading, error } = useZscoreHistory(symbol)
+  return (
+    <Card title="Volume Z-score" subtitle="Dashed lines: 1.5σ (elevated) and 2.0σ (volume spike)">
+      <DataState isLoading={isLoading} error={error} className="h-56 w-full">
+        <div className="h-56">
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart data={zscores}>
+              <CartesianGrid stroke={chartColors.grid} vertical={false} />
+              <XAxis dataKey="date" {...axisProps} minTickGap={24} />
+              <YAxis {...axisProps} width={36} />
+              <Tooltip {...tooltipStyle} formatter={(v) => `${Number(v).toFixed(2)}σ`} />
+              <ReferenceLine y={1.5} stroke="#eab308" strokeDasharray="4 4" />
+              <ReferenceLine y={2} stroke="#ef4444" strokeDasharray="4 4" />
+              <Bar dataKey="z" name="Z-score">
+                {zscores.map((p, i) => (
+                  <Cell key={i} fill={p.z >= 2 ? '#ef4444' : p.z >= 1.5 ? '#eab308' : '#3b82f6'} />
+                ))}
+              </Bar>
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      </DataState>
+    </Card>
+  )
+}
+
+
+===== frontend/src/components/stocks/StockScreenerTable.tsx =====
+'use client'
+import Link from 'next/link'
+import { useMemo, useState } from 'react'
+import { useUniverse } from '@/lib/hooks'
+import type { TickerData } from '@/lib/types'
+import { Card } from '@/components/ui/Card'
+import { DataState } from '@/components/ui/DataState'
+import { SeverityBadge } from '@/components/ui/SeverityBadge'
+import { SEVERITY_RANK, cn, fmtCompact, fmtPct, fmtPrice, fmtVol, fmtZ } from '@/lib/utils'
+
+type SortKey = 'ticker' | 'price' | 'change_pct' | 'garch_vol' | 'q90' | 'volume_zscore' | 'severity'
+
+const COLS: { key: SortKey; label: string; right?: boolean }[] = [
+  { key: 'ticker', label: 'Ticker' },
+  { key: 'price', label: 'Price', right: true },
+  { key: 'change_pct', label: 'Change', right: true },
+  { key: 'garch_vol', label: 'GARCH vol', right: true },
+  { key: 'q90', label: 'Q90', right: true },
+  { key: 'volume_zscore', label: 'Volume Z', right: true },
+  { key: 'severity', label: 'Severity' },
+]
+
+type NumericKey = Exclude<SortKey, 'ticker' | 'severity'>
+function numValue(t: TickerData, k: Exclude<SortKey, 'ticker'>): number {
+  return k === 'severity' ? SEVERITY_RANK[t.severity] : t[k as NumericKey]
+}
+
+export function StockScreenerTable() {
+  const { tickers, isLoading, error } = useUniverse()
+  const [query, setQuery] = useState('')
+  const [sortKey, setSortKey] = useState<SortKey>('severity')
+  const [asc, setAsc] = useState(true)
+
+  const rows = useMemo(() => {
+    const q = query.trim().toUpperCase()
+    const filtered = tickers.filter((t) => t.ticker.includes(q))
+    return [...filtered].sort((a, b) => {
+      const cmp = sortKey === 'ticker' ? a.ticker.localeCompare(b.ticker) : numValue(a, sortKey) - numValue(b, sortKey)
+      return asc ? cmp : -cmp
+    })
+  }, [tickers, query, sortKey, asc])
+
+  const toggle = (k: SortKey) => {
+    if (k === sortKey) setAsc(!asc)
+    else { setSortKey(k); setAsc(k === 'ticker' || k === 'severity') }
+  }
+
+  return (
+    <Card>
+      <input
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="Search ticker…"
+        className="mb-3 w-full max-w-xs rounded-md border border-white/10 bg-transparent px-3 py-2 text-sm"
+      />
+      <DataState isLoading={isLoading} error={error} className="h-96 w-full">
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-white/10 text-xs text-gray-500">
+                {COLS.map((c) => (
+                  <th key={c.key} className={cn('cursor-pointer select-none px-2 py-2 font-medium', c.right ? 'text-right' : 'text-left')} onClick={() => toggle(c.key)}>
+                    {c.label}{sortKey === c.key ? (asc ? ' ▲' : ' ▼') : ''}
+                  </th>
+                ))}
+                <th className="px-2 py-2 text-right text-xs font-medium text-gray-500">Volume</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((t) => (
+                <tr key={t.ticker} className="border-b border-white/5 hover:bg-white/[0.03]">
+                  <td className="px-2 py-2 font-medium"><Link href={`/stocks/${t.ticker}`} className="hover:underline">{t.ticker}</Link></td>
+                  <td className="px-2 py-2 text-right">{fmtPrice(t.price)}</td>
+                  <td className={cn('px-2 py-2 text-right', t.change_pct >= 0 ? 'text-emerald-400' : 'text-red-400')}>{fmtPct(t.change_pct)}</td>
+                  <td className="px-2 py-2 text-right">{fmtVol(t.garch_vol)}</td>
+                  <td className="px-2 py-2 text-right text-gray-400">{fmtVol(t.q90)}</td>
+                  <td className="px-2 py-2 text-right">{fmtZ(t.volume_zscore)}</td>
+                  <td className="px-2 py-2"><SeverityBadge severity={t.severity} /></td>
+                  <td className="px-2 py-2 text-right text-gray-400">{fmtCompact(t.volume)}</td>
+                </tr>
+              ))}
+              {rows.length === 0 && (
+                <tr><td colSpan={8} className="px-2 py-6 text-center text-gray-500">No tickers match “{query}”.</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </DataState>
+    </Card>
+  )
+}
+
+
+===== frontend/src/components/trends/CalibrationCurve.tsx =====
+'use client'
+import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { useAnalytics } from '@/lib/hooks'
+import { axisProps, chartColors, tooltipStyle } from '@/lib/chartTheme'
+import { Card } from '@/components/ui/Card'
+import { DataState } from '@/components/ui/DataState'
+
+export function CalibrationCurve() {
+  const { calibration, isLoading, error } = useAnalytics()
+  return (
+    <Card title="Calibration" subtitle="Nominal quantile (x) vs observed frequency (y); closer to the diagonal is better">
+      <DataState isLoading={isLoading} error={error} className="h-64 w-full">
+        <div className="h-64">
+          <ResponsiveContainer width="100%" height="100%">
+            <LineChart>
+              <CartesianGrid stroke={chartColors.grid} />
+              <XAxis type="number" dataKey="x" domain={[0, 1]} {...axisProps} />
+              <YAxis type="number" dataKey="y" domain={[0, 1]} {...axisProps} width={36} />
+              <Tooltip {...tooltipStyle} />
+              <Legend wrapperStyle={{ fontSize: 12 }} />
+              <Line data={calibration.perfect} dataKey="y" name="Perfect" stroke={chartColors.perfect} strokeDasharray="4 4" dot={false} />
+              <Line data={calibration.baseline} dataKey="y" name="Baseline" stroke={chartColors.baseline} />
+              <Line data={calibration.hybrid} dataKey="y" name="GARCH Hybrid" stroke={chartColors.hybrid} strokeWidth={2} />
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+      </DataState>
+    </Card>
+  )
+}
+
+
+===== frontend/src/components/trends/CoverageComparison.tsx =====
+import { Card } from '@/components/ui/Card'
+
+// Server-safe: props only. Parent passes data from useAnalytics().
+export function CoverageComparison({
+  coverage, dmSummary,
+}: {
+  coverage: { hybrid: number; baseline: number; target: number }
+  dmSummary: { statistic: number; p_value_display: string }
+}) {
+  const bars = [
+    { label: 'GARCH Hybrid', value: coverage.hybrid, color: 'bg-blue-500' },
+    { label: 'Baseline', value: coverage.baseline, color: 'bg-gray-500' },
+  ]
+  return (
+    <Card title="Q10–Q90 coverage" subtitle={`Share of outcomes inside the forecast band (target ${coverage.target}%)`}>
+      <div className="space-y-3">
+        {bars.map((b) => (
+          <div key={b.label}>
+            <div className="mb-1 flex justify-between text-sm">
+              <span>{b.label}</span><span className="text-gray-400">{b.value.toFixed(2)}%</span>
+            </div>
+            <div className="relative h-3 rounded-full bg-white/10">
+              <div className={`h-3 rounded-full ${b.color}`} style={{ width: `${b.value}%` }} />
+              <div className="absolute inset-y-[-3px] w-0.5 bg-white/70" style={{ left: `${coverage.target}%` }} title="Target" />
+            </div>
+          </div>
+        ))}
+      </div>
+      <p className="mt-4 text-sm text-gray-400">
+        Pooled Diebold–Mariano statistic {dmSummary.statistic.toFixed(2)} ({dmSummary.p_value_display}) in favour of the hybrid model.
+      </p>
+    </Card>
+  )
+}
+
+
+===== frontend/src/components/trends/DMTestTable.tsx =====
+'use client'
+import { useAnalytics } from '@/lib/hooks'
+import { Card } from '@/components/ui/Card'
+import { DataState } from '@/components/ui/DataState'
+import { cn, fmtPValue } from '@/lib/utils'
+
+export function DMTestTable() {
+  const { dmPerTicker, isLoading, error } = useAnalytics()
+  return (
+    <Card title="Diebold–Mariano tests" subtitle="Per-ticker forecast comparison (positive statistic favours the hybrid)">
+      <DataState isLoading={isLoading} error={error} className="h-64 w-full">
+        <div className="max-h-96 overflow-auto">
+          <table className="w-full text-sm">
+            <thead className="sticky top-0 bg-[#0b0f17]">
+              <tr className="border-b border-white/10 text-left text-xs text-gray-500">
+                <th className="px-2 py-2 font-medium">Ticker</th>
+                <th className="px-2 py-2 text-right font-medium">DM stat</th>
+                <th className="px-2 py-2 text-right font-medium">p-value</th>
+                <th className="px-2 py-2 font-medium">Winner</th>
+              </tr>
+            </thead>
+            <tbody>
+              {dmPerTicker.map((r) => (
+                <tr key={r.ticker} className="border-b border-white/5">
+                  <td className="px-2 py-2 font-medium">{r.ticker}</td>
+                  <td className="px-2 py-2 text-right">{r.dm_stat.toFixed(3)}</td>
+                  <td className="px-2 py-2 text-right text-gray-400">{fmtPValue(r.p_value)}</td>
+                  <td className={cn('px-2 py-2', r.significant ? 'text-blue-300' : 'text-gray-500')}>{r.winner}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </DataState>
+    </Card>
+  )
+}
+
+
+===== frontend/src/components/trends/ModelComparisonChart.tsx =====
+'use client'
+import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { useAnalytics } from '@/lib/hooks'
+import { axisProps, chartColors, tooltipStyle } from '@/lib/chartTheme'
+import { Card } from '@/components/ui/Card'
+import { DataState } from '@/components/ui/DataState'
+
+export function ModelComparisonChart() {
+  const { modelMetrics, isLoading, error } = useAnalytics()
+  return (
+    <Card title="Model comparison" subtitle="Lower is better: baseline vs GARCH-hybrid LSTM">
+      <DataState isLoading={isLoading} error={error} className="h-64 w-full">
+        <div className="h-64">
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart data={modelMetrics}>
+              <CartesianGrid stroke={chartColors.grid} vertical={false} />
+              <XAxis dataKey="metric" {...axisProps} />
+              <YAxis {...axisProps} width={52} tickFormatter={(v: number) => v.toFixed(3)} />
+              <Tooltip {...tooltipStyle} formatter={(v) => Number(v).toFixed(6)} />
+              <Legend wrapperStyle={{ fontSize: 12 }} />
+              <Bar dataKey="baseline" name="Baseline" fill={chartColors.baseline} radius={[4, 4, 0, 0]} />
+              <Bar dataKey="hybrid" name="GARCH Hybrid" fill={chartColors.hybrid} radius={[4, 4, 0, 0]} />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      </DataState>
+    </Card>
+  )
+}
+
+
+===== frontend/src/components/ui/Card.tsx =====
+import { cn } from '@/lib/utils'
+
+export function Card({
+  title, subtitle, className, children,
+}: { title?: string; subtitle?: string; className?: string; children: React.ReactNode }) {
+  return (
+    <section className={cn('rounded-xl border border-white/10 bg-white/[0.03] p-4', className)}>
+      {title && (
+        <header className="mb-3">
+          <h2 className="text-sm font-semibold text-gray-100">{title}</h2>
+          {subtitle && <p className="text-xs text-gray-500">{subtitle}</p>}
+        </header>
+      )}
+      {children}
+    </section>
+  )
+}
+
+
+===== frontend/src/components/ui/DataState.tsx =====
+import { Skeleton } from './skeleton'
+
+export function DataState({
+  isLoading, error, className = 'h-48 w-full rounded-xl', children,
+}: {
+  isLoading: boolean
+  error?: unknown
+  className?: string
+  children: React.ReactNode
+}) {
+  if (isLoading) return <Skeleton className={className} />
+  if (error) return <div className="p-4 text-red-400">Failed to load data. Is the backend running?</div>
+  return <>{children}</>
+}
+
+
+===== frontend/src/components/ui/SeverityBadge.tsx =====
+import type { Severity } from '@/lib/types'
+import { SEVERITY_STYLES, cn } from '@/lib/utils'
+
+export function SeverityBadge({ severity }: { severity: Severity }) {
+  const s = SEVERITY_STYLES[severity]
+  return (
+    <span className={cn('inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset', s.badge)}>
+      {s.label}
+    </span>
+  )
+}
+
+
+===== frontend/src/components/ui/skeleton.tsx =====
+import { cn } from '@/lib/utils'
+
+export function Skeleton({ className }: { className?: string }) {
+  return <div className={cn('animate-pulse rounded-md bg-white/10', className)} />
+}
+
+
+===== frontend/src/lib/api.ts =====
+import axios from 'axios'
+import type {
+  TickerData, AlertItem, FanPoint, PricePoint, ZScorePoint,
+  DMTestResult, ModelMetric, CalibrationPoint,
+} from './types'
+import { clearAuthCookie } from './auth-cookie'
+
+const BASE = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000'
+
+export const apiClient = axios.create({ baseURL: BASE })
+
+// Inject auth token from the persisted Zustand store on every request
+apiClient.interceptors.request.use((config) => {
+  if (typeof window !== 'undefined') {
+    const raw = localStorage.getItem('volatility-analyzer-auth')
+    if (raw) {
+      try {
+        const token = JSON.parse(raw)?.state?.token
+        if (token) config.headers.Authorization = `Bearer ${token}`
+      } catch {}
+    }
+  }
+  return config
+})
+
+// Expired / invalid token -> clear session and send the user to /login
+apiClient.interceptors.response.use(
+  (res) => res,
+  (err) => {
+    const isLogin = err?.config?.url?.includes('/auth/login')
+    if (err?.response?.status === 401 && !isLogin && typeof window !== 'undefined') {
+      try { localStorage.removeItem('volascope-auth') } catch {}
+      clearAuthCookie()
+      if (window.location.pathname !== '/login') window.location.replace('/login')
+    }
+    return Promise.reject(err)
+  },
+)
+
+export interface UniverseResponse { tickers: TickerData[]; as_of: string; market_open: boolean }
+export interface AnalyticsResponse {
+  model_metrics: ModelMetric[]
+  coverage: { hybrid: number; baseline: number; target: number }
+  dm_summary: { statistic: number; p_value_display: string }
+  dm_per_ticker: DMTestResult[]
+  calibration: { perfect: CalibrationPoint[]; hybrid: CalibrationPoint[]; baseline: CalibrationPoint[] }
+}
+export interface AlertHistoryRow {
+  id: string; ticker: string; severity: TickerData['severity']
+  reason: string; created_at: string; status: string
+}
+
+export const api = {
+  login: (email: string, password: string) =>
+    apiClient.post<{ access_token: string; user: { email: string; name: string } }>(
+      '/api/v1/auth/login', { email, password }),
+  getUniverse: () => apiClient.get<UniverseResponse>('/api/v1/tickers'),
+  getTicker: (symbol: string) => apiClient.get<TickerData>(`/api/v1/tickers/${symbol}`),
+  getFanChart: (symbol: string) => apiClient.get<FanPoint[]>(`/api/v1/tickers/${symbol}/fan`),
+  getPriceHistory: (symbol: string) => apiClient.get<PricePoint[]>(`/api/v1/tickers/${symbol}/price`),
+  getZscoreHistory: (symbol: string) => apiClient.get<ZScorePoint[]>(`/api/v1/tickers/${symbol}/zscore`),
+  getAlerts: () => apiClient.get<AlertItem[]>('/api/v1/alerts'),
+  getAlertHistory: () => apiClient.get<AlertHistoryRow[]>('/api/v1/alerts/history'),
+  dismissAlert: (id: string) => apiClient.post(`/api/v1/alerts/${id}/dismiss`),
+  getAnalytics: () => apiClient.get<AnalyticsResponse>('/api/v1/analytics/all'),
+}
+
+
+===== frontend/src/lib/auth-cookie.ts =====
+// middleware.ts only checks that AUTH_COOKIE exists; the real auth check is the JWT on the API.
+export const AUTH_COOKIE = 'volatility-analyzer-session'
+const MAX_AGE = 60 * 60 * 24 // matches JWT_EXPIRE_HOURS=24
+
+function write(name: string, value: string, maxAge: number) {
+  if (typeof document === 'undefined') return
+  document.cookie = `${name}=${value}; path=/; max-age=${maxAge}; SameSite=Lax`
+}
+export function setAuthCookie() { write(AUTH_COOKIE, '1', MAX_AGE) }
+export function clearAuthCookie() { write(AUTH_COOKIE, '', 0) }
+
+
+===== frontend/src/lib/chartTheme.ts =====
+export const chartColors = {
+  grid: '#1f2937',
+  axis: '#6b7280',
+  band: '#3b82f6',
+  q50: '#60a5fa',
+  actual: '#e5e7eb',
+  garch: '#f59e0b',
+  price: '#22d3ee',
+  baseline: '#6b7280',
+  hybrid: '#3b82f6',
+  perfect: '#9ca3af',
+}
+export const tooltipStyle = {
+  contentStyle: { background: '#111827', border: '1px solid #374151', borderRadius: 8, fontSize: 12 },
+  labelStyle: { color: '#9ca3af' },
+}
+export const axisProps = { stroke: chartColors.axis, fontSize: 11, tickLine: false } as const
+
+
+===== frontend/src/lib/hooks.ts =====
+'use client'
+import { useState } from 'react'
+import useSWR from 'swr'
+import { api } from './api'
+import {
+  tickers as mockTickers,
+  alerts as mockAlerts,
+  getFanChart as mockFan,
+  getPriceHistory as mockPrice,
+  getZscoreHistory as mockZ,
+  modelMetrics as mockMetrics,
+  coverageStats as mockCoverage,
+  dmSummary as mockDmSummary,
+  dmTestResults as mockDm,
+  calibration as mockCal,
+} from './mockData'
+
+// Mock data stays available for local dev without a backend (NEXT_PUBLIC_USE_MOCK=true)
+const USE_MOCK = process.env.NEXT_PUBLIC_USE_MOCK === 'true'
+
+// Every hook returns { isLoading, error } so components can render skeleton / error states.
+
+export function useUniverse() {
+  const { data, error, isLoading } = useSWR(
+    USE_MOCK ? null : 'universe',
+    () => api.getUniverse().then((r) => r.data),
+    { refreshInterval: 30_000 },
+  )
+  return {
+    tickers: USE_MOCK ? mockTickers : (data?.tickers ?? []),
+    asOf: USE_MOCK ? null : (data?.as_of ?? null),
+    marketOpen: USE_MOCK ? true : (data?.market_open ?? true),
+    isLoading: !USE_MOCK && isLoading,
+    error: USE_MOCK ? null : error,
+  }
+}
+
+export function useTicker(symbol: string) {
+  const { data, error, isLoading } = useSWR(
+    USE_MOCK ? null : `ticker:${symbol}`,
+    () => api.getTicker(symbol).then((r) => r.data),
+    { refreshInterval: 30_000 },
+  )
+  const mock = mockTickers.find((t) => t.ticker === symbol.toUpperCase())
+  return {
+    ticker: USE_MOCK ? mock : data,
+    isLoading: !USE_MOCK && isLoading,
+    error: USE_MOCK ? null : error,
+  }
+}
+
+export function useFanChart(symbol: string) {
+  const { data, error, isLoading } = useSWR(
+    USE_MOCK ? null : `fan:${symbol}`,
+    () => api.getFanChart(symbol).then((r) => r.data),
+  )
+  return {
+    fan: USE_MOCK ? mockFan(symbol) : (data ?? []),
+    isLoading: !USE_MOCK && isLoading,
+    error: USE_MOCK ? null : error,
+  }
+}
+
+export function usePriceHistory(symbol: string) {
+  const { data, error, isLoading } = useSWR(
+    USE_MOCK ? null : `price:${symbol}`,
+    () => api.getPriceHistory(symbol).then((r) => r.data),
+  )
+  return {
+    prices: USE_MOCK ? mockPrice(symbol) : (data ?? []),
+    isLoading: !USE_MOCK && isLoading,
+    error: USE_MOCK ? null : error,
+  }
+}
+
+export function useZscoreHistory(symbol: string) {
+  const { data, error, isLoading } = useSWR(
+    USE_MOCK ? null : `zscore:${symbol}`,
+    () => api.getZscoreHistory(symbol).then((r) => r.data),
+  )
+  return {
+    zscores: USE_MOCK ? mockZ(symbol) : (data ?? []),
+    isLoading: !USE_MOCK && isLoading,
+    error: USE_MOCK ? null : error,
+  }
+}
+
+export function useAlerts() {
+  const [mockDismissed, setMockDismissed] = useState<string[]>([])
+  const { data, error, isLoading, mutate } = useSWR(
+    USE_MOCK ? null : 'alerts',
+    () => api.getAlerts().then((r) => r.data),
+    { refreshInterval: 30_000 },
+  )
+  // Optimistic dismiss: hide immediately, then confirm with the server
+  const dismiss = async (id: string) => {
+    if (USE_MOCK) {
+      setMockDismissed((d) => [...d, id])
+      return
+    }
+    await mutate(
+      async (current) => {
+        await api.dismissAlert(id)
+        return (current ?? []).filter((a) => a.id !== id)
+      },
+      {
+        optimisticData: (current) => (current ?? []).filter((a) => a.id !== id),
+        rollbackOnError: true,
+        revalidate: false,
+      },
+    )
+  }
+  return {
+    alerts: USE_MOCK ? mockAlerts.filter((a) => !mockDismissed.includes(a.id)) : (data ?? []),
+    isLoading: !USE_MOCK && isLoading,
+    error: USE_MOCK ? null : error,
+    dismiss,
+  }
+}
+
+export function useAlertHistory() {
+  const { data, error, isLoading } = useSWR(
+    USE_MOCK ? null : 'alert-history',
+    () => api.getAlertHistory().then((r) => r.data),
+    { refreshInterval: 60_000 },
+  )
+  const mockHistory = mockAlerts.map((a) => ({
+    ...a,
+    reason: a.reason.length > 60 ? a.reason.slice(0, 60) + '...' : a.reason,
+    status: 'Active',
+  }))
+  return { history: USE_MOCK ? mockHistory : (data ?? []), isLoading: !USE_MOCK && isLoading, error: USE_MOCK ? null : error }
+}
+
+export function useAnalytics() {
+  const { data, error, isLoading } = useSWR(
+    USE_MOCK ? null : 'analytics',
+    () => api.getAnalytics().then((r) => r.data),
+  )
+  return {
+    modelMetrics: USE_MOCK ? mockMetrics : (data?.model_metrics ?? []),
+    coverage: USE_MOCK ? mockCoverage : (data?.coverage ?? { hybrid: 82.87, baseline: 75.09, target: 80 }),
+    dmSummary: USE_MOCK ? mockDmSummary : (data?.dm_summary ?? { statistic: 10.73, p_value_display: 'p < 10⁻¹⁵' }),
+    dmPerTicker: USE_MOCK ? mockDm : (data?.dm_per_ticker ?? []),
+    calibration: USE_MOCK ? mockCal : (data?.calibration ?? { perfect: [], hybrid: [], baseline: [] }),
+    isLoading: !USE_MOCK && isLoading,
+    error: USE_MOCK ? null : error,
+  }
+}
+
+
+===== frontend/src/lib/mockData.ts =====
+// Mock data - fallback for local dev (NEXT_PUBLIC_USE_MOCK=true). Severity/reason values here were
+// generated with the backend's severity engine, so mock mode and API mode agree.
+import type {
+  TickerData, AlertItem, FanPoint, PricePoint, ZScorePoint, DMTestResult, ModelMetric, CalibrationPoint,
+} from './types'
+
+export const tickers: TickerData[] = [
+  {
+    "ticker": "AAPL",
+    "price": 182.43,
+    "change_pct": 1.23,
+    "high": 183.2,
+    "low": 180.1,
+    "volume": 58432100,
+    "rolling_vol": 0.0112,
+    "garch_vol": 0.0118,
+    "q10": 0.0089,
+    "q50": 0.0121,
+    "q90": 0.0198,
+    "volume_zscore": 0.42,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  },
+  {
+    "ticker": "MSFT",
+    "price": 415.2,
+    "change_pct": 0.87,
+    "high": 417.5,
+    "low": 413.2,
+    "volume": 22341000,
+    "rolling_vol": 0.0098,
+    "garch_vol": 0.0103,
+    "q10": 0.0081,
+    "q50": 0.0107,
+    "q90": 0.0179,
+    "volume_zscore": 0.18,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  },
+  {
+    "ticker": "GOOGL",
+    "price": 172.85,
+    "change_pct": -0.34,
+    "high": 174.1,
+    "low": 171.9,
+    "volume": 19872000,
+    "rolling_vol": 0.0134,
+    "garch_vol": 0.0141,
+    "q10": 0.0098,
+    "q50": 0.0139,
+    "q90": 0.0221,
+    "volume_zscore": 0.61,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  },
+  {
+    "ticker": "NVDA",
+    "price": 875.3,
+    "change_pct": 2.91,
+    "high": 882.4,
+    "low": 864.1,
+    "volume": 41253000,
+    "rolling_vol": 0.0289,
+    "garch_vol": 0.0312,
+    "q10": 0.0201,
+    "q50": 0.0298,
+    "q90": 0.0441,
+    "volume_zscore": 1.82,
+    "severity": "ELEVATED",
+    "reason": "Unusual volume participation (Z=1.82σ)"
+  },
+  {
+    "ticker": "AMZN",
+    "price": 196.5,
+    "change_pct": 1.45,
+    "high": 198.2,
+    "low": 194.8,
+    "volume": 31245000,
+    "rolling_vol": 0.0156,
+    "garch_vol": 0.0162,
+    "q10": 0.0109,
+    "q50": 0.0158,
+    "q90": 0.0247,
+    "volume_zscore": 0.73,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  },
+  {
+    "ticker": "TSLA",
+    "price": 248.7,
+    "change_pct": 3.82,
+    "high": 251.3,
+    "low": 241.2,
+    "volume": 89234000,
+    "rolling_vol": 0.0398,
+    "garch_vol": 0.0423,
+    "q10": 0.0274,
+    "q50": 0.0389,
+    "q90": 0.0521,
+    "volume_zscore": 2.34,
+    "severity": "MEDIUM",
+    "reason": "Elevated vol + volume spike (Z=2.34σ). GARCH Vol crossed Q50."
+  },
+  {
+    "ticker": "AMD",
+    "price": 162.4,
+    "change_pct": 2.18,
+    "high": 164.8,
+    "low": 159.2,
+    "volume": 52341000,
+    "rolling_vol": 0.0278,
+    "garch_vol": 0.0291,
+    "q10": 0.0187,
+    "q50": 0.0279,
+    "q90": 0.0418,
+    "volume_zscore": 1.67,
+    "severity": "ELEVATED",
+    "reason": "Unusual volume participation (Z=1.67σ)"
+  },
+  {
+    "ticker": "NFLX",
+    "price": 638.9,
+    "change_pct": -1.12,
+    "high": 645.3,
+    "low": 635.4,
+    "volume": 8923000,
+    "rolling_vol": 0.0201,
+    "garch_vol": 0.0214,
+    "q10": 0.0143,
+    "q50": 0.0209,
+    "q90": 0.0312,
+    "volume_zscore": 0.29,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  },
+  {
+    "ticker": "META",
+    "price": 503.2,
+    "change_pct": 0.64,
+    "high": 506.1,
+    "low": 500.8,
+    "volume": 18234000,
+    "rolling_vol": 0.0178,
+    "garch_vol": 0.0185,
+    "q10": 0.0122,
+    "q50": 0.0181,
+    "q90": 0.0273,
+    "volume_zscore": 0.54,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  },
+  {
+    "ticker": "JPM",
+    "price": 198.4,
+    "change_pct": 0.32,
+    "high": 199.8,
+    "low": 197.1,
+    "volume": 12341000,
+    "rolling_vol": 0.0089,
+    "garch_vol": 0.0094,
+    "q10": 0.0071,
+    "q50": 0.0092,
+    "q90": 0.0148,
+    "volume_zscore": 0.11,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  },
+  {
+    "ticker": "XOM",
+    "price": 114.2,
+    "change_pct": -0.78,
+    "high": 115.4,
+    "low": 113.6,
+    "volume": 14532000,
+    "rolling_vol": 0.0134,
+    "garch_vol": 0.0141,
+    "q10": 0.0097,
+    "q50": 0.0138,
+    "q90": 0.0219,
+    "volume_zscore": 0.44,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  },
+  {
+    "ticker": "PFE",
+    "price": 28.9,
+    "change_pct": -1.34,
+    "high": 29.4,
+    "low": 28.6,
+    "volume": 41234000,
+    "rolling_vol": 0.0112,
+    "garch_vol": 0.0118,
+    "q10": 0.0081,
+    "q50": 0.0115,
+    "q90": 0.0183,
+    "volume_zscore": 0.87,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  },
+  {
+    "ticker": "KO",
+    "price": 63.4,
+    "change_pct": 0.19,
+    "high": 63.8,
+    "low": 63.1,
+    "volume": 9823000,
+    "rolling_vol": 0.0061,
+    "garch_vol": 0.0064,
+    "q10": 0.0047,
+    "q50": 0.0063,
+    "q90": 0.0098,
+    "volume_zscore": -0.23,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  },
+  {
+    "ticker": "WMT",
+    "price": 82.6,
+    "change_pct": 0.48,
+    "high": 83.1,
+    "low": 82.2,
+    "volume": 7234000,
+    "rolling_vol": 0.0073,
+    "garch_vol": 0.0078,
+    "q10": 0.0055,
+    "q50": 0.0076,
+    "q90": 0.0121,
+    "volume_zscore": 0.12,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  },
+  {
+    "ticker": "DIS",
+    "price": 112.8,
+    "change_pct": -0.56,
+    "high": 113.9,
+    "low": 112.1,
+    "volume": 11234000,
+    "rolling_vol": 0.0145,
+    "garch_vol": 0.0152,
+    "q10": 0.0103,
+    "q50": 0.0149,
+    "q90": 0.0234,
+    "volume_zscore": 0.38,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  },
+  {
+    "ticker": "GME",
+    "price": 21.4,
+    "change_pct": 5.42,
+    "high": 22.1,
+    "low": 19.8,
+    "volume": 73412000,
+    "rolling_vol": 0.0612,
+    "garch_vol": 0.0589,
+    "q10": 0.0381,
+    "q50": 0.0542,
+    "q90": 0.0712,
+    "volume_zscore": 2.18,
+    "severity": "MEDIUM",
+    "reason": "Elevated vol + volume spike (Z=2.18σ). GARCH Vol crossed Q50."
+  },
+  {
+    "ticker": "COIN",
+    "price": 238.1,
+    "change_pct": 4.21,
+    "high": 241.8,
+    "low": 229.4,
+    "volume": 18923000,
+    "rolling_vol": 0.0712,
+    "garch_vol": 0.0798,
+    "q10": 0.0498,
+    "q50": 0.0701,
+    "q90": 0.0812,
+    "volume_zscore": 3.84,
+    "severity": "MEDIUM",
+    "reason": "Elevated vol + volume spike (Z=3.84σ). GARCH Vol crossed Q50."
+  },
+  {
+    "ticker": "PLTR",
+    "price": 42.3,
+    "change_pct": 3.14,
+    "high": 43.1,
+    "low": 40.8,
+    "volume": 62341000,
+    "rolling_vol": 0.0389,
+    "garch_vol": 0.0412,
+    "q10": 0.0267,
+    "q50": 0.0384,
+    "q90": 0.0498,
+    "volume_zscore": 2.71,
+    "severity": "MEDIUM",
+    "reason": "Elevated vol + volume spike (Z=2.71σ). GARCH Vol crossed Q50."
+  },
+  {
+    "ticker": "SPY",
+    "price": 591.2,
+    "change_pct": 0.43,
+    "high": 592.8,
+    "low": 589.4,
+    "volume": 71234000,
+    "rolling_vol": 0.0071,
+    "garch_vol": 0.0075,
+    "q10": 0.0053,
+    "q50": 0.0074,
+    "q90": 0.0118,
+    "volume_zscore": 0.31,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  },
+  {
+    "ticker": "QQQ",
+    "price": 498.3,
+    "change_pct": 0.89,
+    "high": 500.1,
+    "low": 496.2,
+    "volume": 43123000,
+    "rolling_vol": 0.0098,
+    "garch_vol": 0.0102,
+    "q10": 0.0071,
+    "q50": 0.0099,
+    "q90": 0.0158,
+    "volume_zscore": 0.47,
+    "severity": "NORMAL",
+    "reason": "All metrics within baseline"
+  }
+]
+
+export const alerts: AlertItem[] = [
+  {
+    "id": "COIN-MEDIUM",
+    "ticker": "COIN",
+    "severity": "MEDIUM",
+    "reason": "Elevated vol + volume spike (Z=3.84σ). GARCH Vol crossed Q50.",
+    "created_at": "2026-11-01T11:45:00Z"
+  },
+  {
+    "id": "GME-MEDIUM",
+    "ticker": "GME",
+    "severity": "MEDIUM",
+    "reason": "Elevated vol + volume spike (Z=2.18σ). GARCH Vol crossed Q50.",
+    "created_at": "2026-11-01T11:38:00Z"
+  },
+  {
+    "id": "PLTR-MEDIUM",
+    "ticker": "PLTR",
+    "severity": "MEDIUM",
+    "reason": "Elevated vol + volume spike (Z=2.71σ). GARCH Vol crossed Q50.",
+    "created_at": "2026-11-01T10:31:00Z"
+  },
+  {
+    "id": "TSLA-MEDIUM",
+    "ticker": "TSLA",
+    "severity": "MEDIUM",
+    "reason": "Elevated vol + volume spike (Z=2.34σ). GARCH Vol crossed Q50.",
+    "created_at": "2026-11-01T10:24:00Z"
+  },
+  {
+    "id": "AMD-ELEVATED",
+    "ticker": "AMD",
+    "severity": "ELEVATED",
+    "reason": "Unusual volume participation (Z=1.67σ)",
+    "created_at": "2026-11-01T09:17:00Z"
+  },
+  {
+    "id": "NVDA-ELEVATED",
+    "ticker": "NVDA",
+    "severity": "ELEVATED",
+    "reason": "Unusual volume participation (Z=1.82σ)",
+    "created_at": "2026-11-01T09:10:00Z"
+  }
+]
+
+export const modelMetrics: ModelMetric[] = [
+  {
+    "metric": "Pinball Loss",
+    "baseline": 0.009799,
+    "hybrid": 0.007498
+  },
+  {
+    "metric": "MAE",
+    "baseline": 0.009868,
+    "hybrid": 0.007429
+  },
+  {
+    "metric": "RMSE",
+    "baseline": 0.01491,
+    "hybrid": 0.011459
+  }
+]
+
+export const coverageStats = {
+  "hybrid": 82.87,
+  "baseline": 75.09,
+  "target": 80.0
+}
+
+export const dmSummary = {
+  "statistic": 10.73,
+  "p_value_display": "p < 10⁻¹⁵"
+}
+
+export const dmTestResults: DMTestResult[] = [
+  {
+    "ticker": "AAPL",
+    "dm_stat": 0.625,
+    "p_value": 0.5317,
+    "significant": false,
+    "winner": "No significant difference"
+  },
+  {
+    "ticker": "AMD",
+    "dm_stat": 4.097,
+    "p_value": 4.2e-05,
+    "significant": true,
+    "winner": "GARCH Hybrid"
+  },
+  {
+    "ticker": "AMZN",
+    "dm_stat": -1.082,
+    "p_value": 0.2792,
+    "significant": false,
+    "winner": "No significant difference"
+  },
+  {
+    "ticker": "COIN",
+    "dm_stat": 6.708,
+    "p_value": 1.97e-11,
+    "significant": true,
+    "winner": "GARCH Hybrid"
+  },
+  {
+    "ticker": "DIS",
+    "dm_stat": 0.617,
+    "p_value": 0.5369,
+    "significant": false,
+    "winner": "No significant difference"
+  },
+  {
+    "ticker": "GME",
+    "dm_stat": -0.942,
+    "p_value": 0.346,
+    "significant": false,
+    "winner": "No significant difference"
+  },
+  {
+    "ticker": "GOOGL",
+    "dm_stat": 1.579,
+    "p_value": 0.1144,
+    "significant": false,
+    "winner": "No significant difference"
+  },
+  {
+    "ticker": "JPM",
+    "dm_stat": 3.874,
+    "p_value": 0.000107,
+    "significant": true,
+    "winner": "GARCH Hybrid"
+  },
+  {
+    "ticker": "KO",
+    "dm_stat": 8.803,
+    "p_value": 0.0,
+    "significant": true,
+    "winner": "GARCH Hybrid"
+  },
+  {
+    "ticker": "META",
+    "dm_stat": -1.23,
+    "p_value": 0.2188,
+    "significant": false,
+    "winner": "No significant difference"
+  },
+  {
+    "ticker": "MSFT",
+    "dm_stat": 0.962,
+    "p_value": 0.3359,
+    "significant": false,
+    "winner": "No significant difference"
+  },
+  {
+    "ticker": "NFLX",
+    "dm_stat": -0.743,
+    "p_value": 0.4573,
+    "significant": false,
+    "winner": "No significant difference"
+  },
+  {
+    "ticker": "NVDA",
+    "dm_stat": 1.759,
+    "p_value": 0.0786,
+    "significant": false,
+    "winner": "No significant difference"
+  },
+  {
+    "ticker": "PFE",
+    "dm_stat": 3.62,
+    "p_value": 0.000294,
+    "significant": true,
+    "winner": "GARCH Hybrid"
+  },
+  {
+    "ticker": "PLTR",
+    "dm_stat": 4.666,
+    "p_value": 3.1e-06,
+    "significant": true,
+    "winner": "GARCH Hybrid"
+  },
+  {
+    "ticker": "QQQ",
+    "dm_stat": 4.024,
+    "p_value": 5.73e-05,
+    "significant": true,
+    "winner": "GARCH Hybrid"
+  },
+  {
+    "ticker": "SPY",
+    "dm_stat": 7.674,
+    "p_value": 0.0,
+    "significant": true,
+    "winner": "GARCH Hybrid"
+  },
+  {
+    "ticker": "TSLA",
+    "dm_stat": 3.751,
+    "p_value": 0.000176,
+    "significant": true,
+    "winner": "GARCH Hybrid"
+  },
+  {
+    "ticker": "WMT",
+    "dm_stat": 3.024,
+    "p_value": 0.002499,
+    "significant": true,
+    "winner": "GARCH Hybrid"
+  },
+  {
+    "ticker": "XOM",
+    "dm_stat": 2.53,
+    "p_value": 0.011421,
+    "significant": true,
+    "winner": "GARCH Hybrid"
+  }
+] as DMTestResult[]
+
+export const calibration: { perfect: CalibrationPoint[]; hybrid: CalibrationPoint[]; baseline: CalibrationPoint[] } = {
+  "perfect": [
+    {
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "x": 1.0,
+      "y": 1.0
+    }
+  ],
+  "hybrid": [
+    {
+      "x": 0.1,
+      "y": 0.092
+    },
+    {
+      "x": 0.5,
+      "y": 0.513
+    },
+    {
+      "x": 0.9,
+      "y": 0.897
+    }
+  ],
+  "baseline": [
+    {
+      "x": 0.1,
+      "y": 0.083
+    },
+    {
+      "x": 0.5,
+      "y": 0.498
+    },
+    {
+      "x": 0.9,
+      "y": 0.862
+    }
+  ]
+}
+
+// ---- deterministic synthetic history ----
+function seedFrom(s: string): number {
+  let h = 2166136261
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) }
+  return h >>> 0
+}
+function mulberry32(a: number) {
+  return () => {
+    let t = (a += 0x6d2b79f5)
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+function gauss(r: () => number) {
+  return Math.sqrt(-2 * Math.log(r() || 1e-9)) * Math.cos(2 * Math.PI * r())
+}
+function tradingDays(n: number): string[] {
+  const days: string[] = []
+  const d = new Date()
+  d.setUTCHours(12, 0, 0, 0)
+  while (days.length < n) {
+    if (d.getUTCDay() !== 0 && d.getUTCDay() !== 6) days.push(d.toISOString().slice(0, 10))
+    d.setUTCDate(d.getUTCDate() - 1)
+  }
+  return days.reverse()
+}
+const find = (symbol: string) => tickers.find((t) => t.ticker === symbol.toUpperCase())
+
+export function getFanChart(symbol: string, days = 60): FanPoint[] {
+  const t = find(symbol)
+  if (!t) return []
+  const r = mulberry32(seedFrom(symbol))
+  const scale = t.q50 / 0.0121
+  const jit = () => 1 + (r() - 0.5) * 0.06
+  return tradingDays(days).map((date, i) => ({
+    date,
+    actual_vol: +((0.0125 + 0.0035 * Math.sin(i / 6) + (r() - 0.5) * 0.001) * scale).toFixed(6),
+    q10: +(t.q10 * jit()).toFixed(6),
+    q50: +(t.q50 * jit()).toFixed(6),
+    q90: +(t.q90 * jit()).toFixed(6),
+    garch_vol: +(t.q50 * (1 + (r() - 0.5) * 0.04)).toFixed(6),
+  }))
+}
+
+export function getPriceHistory(symbol: string, days = 252): PricePoint[] {
+  const t = find(symbol)
+  if (!t) return []
+  const r = mulberry32(seedFrom(symbol))
+  const walk: number[] = []
+  let acc = 0
+  for (let i = 0; i < days; i++) { acc += 0.0002 + 0.012 * gauss(r); walk.push(acc) }
+  const last = walk[walk.length - 1]
+  return tradingDays(days).map((date, i) => ({ date, price: +(t.price * Math.exp(walk[i] - last)).toFixed(2) }))
+}
+
+export function getZscoreHistory(symbol: string, days = 20): ZScorePoint[] {
+  const t = find(symbol)
+  if (!t) return []
+  const r = mulberry32(seedFrom(symbol) + 7)
+  const dates = tradingDays(days)
+  return dates.map((date, i) => ({
+    date,
+    z: i === dates.length - 1 ? +t.volume_zscore.toFixed(2) : +(-0.4 + r() * 2.2 + t.volume_zscore * 0.25).toFixed(2),
+  }))
+}
+
+
+===== frontend/src/lib/types.ts =====
+export type Severity = 'HIGH' | 'MEDIUM' | 'ELEVATED' | 'NORMAL'
+export interface TickerData {
+  ticker: string; price: number; change_pct: number
+  high: number; low: number; volume: number
+  rolling_vol: number; garch_vol: number
+  q10: number; q50: number; q90: number
+  volume_zscore: number; severity: Severity; reason: string
+}
+export interface AlertItem {
+  id: string; ticker: string; severity: Severity
+  reason: string; created_at: string   // ISO-8601 UTC
+}
+export interface FanPoint {
+  date: string  // 'YYYY-MM-DD'
+  actual_vol: number; q10: number; q50: number; q90: number; garch_vol: number
+}
+export interface PricePoint { date: string; price: number }
+export interface ZScorePoint { date: string; z: number }
+export interface DMTestResult {
+  ticker: string; dm_stat: number; p_value: number
+  significant: boolean; winner: 'GARCH Hybrid' | 'No significant difference'
+}
+export interface ModelMetric { metric: string; baseline: number; hybrid: number }
+export interface CalibrationPoint { x: number; y: number }
+
+
+===== frontend/src/lib/utils.ts =====
+import type { Severity } from './types'
+
+export function cn(...parts: Array<string | false | null | undefined>) {
+  return parts.filter(Boolean).join(' ')
+}
+
+export const fmtPrice = (n: number) =>
+  `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+export const fmtPct = (n: number) => `${n > 0 ? '+' : ''}${n.toFixed(2)}%`
+export const fmtVol = (n: number) => `${(n * 100).toFixed(2)}%` // daily vol decimal -> percent
+export const fmtZ = (n: number) => `${n > 0 ? '+' : ''}${n.toFixed(2)}σ`
+export const fmtCompact = (n: number) =>
+  new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(n)
+export const fmtTimestamp = (iso: string) => {
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime())
+    ? iso
+    : d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
+export const fmtPValue = (p: number) =>
+  p === 0 ? '< 1e-15' : p < 0.001 ? p.toExponential(2) : p.toFixed(4)
+
+export const SEVERITY_STYLES: Record<Severity, { label: string; badge: string; tile: string; bar: string }> = {
+  HIGH:     { label: 'High',     badge: 'bg-red-500/15 text-red-300 ring-red-500/40',          tile: 'bg-red-500/20 border-red-500/50',       bar: '#ef4444' },
+  MEDIUM:   { label: 'Medium',   badge: 'bg-orange-500/15 text-orange-300 ring-orange-500/40', tile: 'bg-orange-500/20 border-orange-500/50', bar: '#f97316' },
+  ELEVATED: { label: 'Elevated', badge: 'bg-yellow-500/15 text-yellow-300 ring-yellow-500/40', tile: 'bg-yellow-500/15 border-yellow-500/40', bar: '#eab308' },
+  NORMAL:   { label: 'Normal',   badge: 'bg-emerald-500/10 text-emerald-300 ring-emerald-500/30', tile: 'bg-emerald-500/10 border-emerald-500/30', bar: '#10b981' },
+}
+export const SEVERITY_RANK: Record<Severity, number> = { HIGH: 0, MEDIUM: 1, ELEVATED: 2, NORMAL: 3 }
+
+
+===== frontend/src/middleware.ts =====
+import { NextResponse, type NextRequest } from 'next/server'
+import { AUTH_COOKIE } from '@/lib/auth-cookie'
+
+
+// Cheap route guard: no session cookie -> /login. Real auth is enforced by the API (JWT).
+export function middleware(req: NextRequest) {
+  const hasSession = req.cookies.get(AUTH_COOKIE)?.value
+  if (!hasSession && !req.nextUrl.pathname.startsWith('/login')) {
+    return NextResponse.redirect(new URL('/login', req.url))
+  }
+  return NextResponse.next()
+}
+
+export const config = {
+  matcher: ['/((?!_next/static|_next/image|favicon.ico|api).*)'],
+}
+
+
+===== frontend/src/store/authStore.ts =====
+'use client'
+import { create } from 'zustand'
+import { persist } from 'zustand/middleware'
+import { setAuthCookie, clearAuthCookie } from '@/lib/auth-cookie'
+
+interface AuthState {
+  user: { email: string; name?: string } | null
+  token: string | null
+  hasHydrated: boolean
+  setHasHydrated: (v: boolean) => void
+  login: (email: string, token: string, name?: string) => void
+  logout: () => void
+}
+
+export const useAuthStore = create<AuthState>()(
+  persist(
+    (set) => ({
+      user: null,
+      token: null,
+      hasHydrated: false,
+      setHasHydrated: (v) => set({ hasHydrated: v }),
+      login: (email, token, name) => {
+        // hasHydrated: true so a login can never leave the layout waiting on rehydration
+        set({ user: { email, name }, token, hasHydrated: true })
+        setAuthCookie()
+      },
+      logout: () => {
+        set({ user: null, token: null })
+        clearAuthCookie()
+      },
+    }),
+    {
+      name: 'volatility-analyzer-auth', // must match the key api.ts reads from localStorage
+      partialize: (s) => ({ user: s.user, token: s.token }), // hasHydrated is never persisted
+      onRehydrateStorage: () => (state) => {
+        // `state` is the freshly hydrated store, so no reference to useAuthStore is needed
+        state?.setHasHydrated(true)
+      },
+    },
+  ),
+)
+
+===== frontend/tailwind.config.ts =====
+import type { Config } from 'tailwindcss'
+
+const config: Config = {
+  content: ['./src/**/*.{ts,tsx}'],
+  theme: { extend: {} },
+  plugins: [],
+}
+export default config
+
+
+===== frontend/tsconfig.json =====
+{
+  "compilerOptions": {
+    "target": "es2017",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "allowJs": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "preserve",
+    "incremental": true,
+    "plugins": [{ "name": "next" }],
+    "paths": { "@/*": ["./src/*"] }
+  },
+  "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
+  "exclude": ["node_modules"]
+}
+
+
+===== package-lock.json =====
+{
+  "name": "Finance App",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "dependencies": {
+        "axios": "^1",
+        "next": "14.2.15",
+        "react": "^18",
+        "react-dom": "^18",
+        "recharts": "^2",
+        "swr": "^2",
+        "zustand": "^4"
+      },
+      "devDependencies": {
+        "@types/node": "^20",
+        "@types/react": "^18",
+        "autoprefixer": "^10",
+        "postcss": "^8",
+        "tailwindcss": "^3",
+        "typescript": "^5"
+      }
+    },
+    "node_modules/@alloc/quick-lru": {
+      "version": "5.3.0",
+      "resolved": "https://registry.npmjs.org/@alloc/quick-lru/-/quick-lru-5.3.0.tgz",
+      "integrity": "sha512-U4+70Pc5ZS9osnCBCE5Jha/ciHM+Yp+CNMNC/7HvYbNRk1Ldd+f7qO65W5qfhu/TCv+/ozljlXXe9Nj8419DMA==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=10"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/sindresorhus"
+      }
+    },
+    "node_modules/@babel/runtime": {
+      "version": "7.29.10",
+      "resolved": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.10.tgz",
+      "integrity": "sha512-NpugTzbKgGrNe45Ui32cN8vCFFMxVtP/9rtfwv0nP5FRDAjvYBxJcLVpYA9mr1jxP6cnIT7x9LUzuDTbWYYNRA==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=6.9.0"
+      }
+    },
+    "node_modules/@jridgewell/gen-mapping": {
+      "version": "0.3.13",
+      "resolved": "https://registry.npmjs.org/@jridgewell/gen-mapping/-/gen-mapping-0.3.13.tgz",
+      "integrity": "sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "@jridgewell/sourcemap-codec": "^1.5.0",
+        "@jridgewell/trace-mapping": "^0.3.24"
+      }
+    },
+    "node_modules/@jridgewell/resolve-uri": {
+      "version": "3.1.2",
+      "resolved": "https://registry.npmjs.org/@jridgewell/resolve-uri/-/resolve-uri-3.1.2.tgz",
+      "integrity": "sha512-bRISgCIjP20/tbWSPWMEi54QVPRZExkuD9lJL+UIxUKtwVJA8wW1Trb1jMs1RFXo1CBTNZ/5hpC9QvmKWdopKw==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=6.0.0"
+      }
+    },
+    "node_modules/@jridgewell/sourcemap-codec": {
+      "version": "1.6.0",
+      "resolved": "https://registry.npmjs.org/@jridgewell/sourcemap-codec/-/sourcemap-codec-1.6.0.tgz",
+      "integrity": "sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw==",
+      "dev": true,
+      "license": "MIT"
+    },
+    "node_modules/@jridgewell/trace-mapping": {
+      "version": "0.3.31",
+      "resolved": "https://registry.npmjs.org/@jridgewell/trace-mapping/-/trace-mapping-0.3.31.tgz",
+      "integrity": "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "@jridgewell/resolve-uri": "^3.1.0",
+        "@jridgewell/sourcemap-codec": "^1.4.14"
+      }
+    },
+    "node_modules/@next/env": {
+      "version": "14.2.15",
+      "resolved": "https://registry.npmjs.org/@next/env/-/env-14.2.15.tgz",
+      "integrity": "sha512-S1qaj25Wru2dUpcIZMjxeMVSwkt8BK4dmWHHiBuRstcIyOsMapqT4A4jSB6onvqeygkSSmOkyny9VVx8JIGamQ==",
+      "license": "MIT"
+    },
+    "node_modules/@next/swc-darwin-arm64": {
+      "version": "14.2.15",
+      "resolved": "https://registry.npmjs.org/@next/swc-darwin-arm64/-/swc-darwin-arm64-14.2.15.tgz",
+      "integrity": "sha512-Rvh7KU9hOUBnZ9TJ28n2Oa7dD9cvDBKua9IKx7cfQQ0GoYUwg9ig31O2oMwH3wm+pE3IkAQ67ZobPfEgurPZIA==",
+      "cpu": [
+        "arm64"
+      ],
+      "license": "MIT",
+      "optional": true,
+      "os": [
+        "darwin"
+      ],
+      "engines": {
+        "node": ">= 10"
+      }
+    },
+    "node_modules/@next/swc-darwin-x64": {
+      "version": "14.2.15",
+      "resolved": "https://registry.npmjs.org/@next/swc-darwin-x64/-/swc-darwin-x64-14.2.15.tgz",
+      "integrity": "sha512-5TGyjFcf8ampZP3e+FyCax5zFVHi+Oe7sZyaKOngsqyaNEpOgkKB3sqmymkZfowy3ufGA/tUgDPPxpQx931lHg==",
+      "cpu": [
+        "x64"
+      ],
+      "license": "MIT",
+      "optional": true,
+      "os": [
+        "darwin"
+      ],
+      "engines": {
+        "node": ">= 10"
+      }
+    },
+    "node_modules/@next/swc-linux-arm64-gnu": {
+      "version": "14.2.15",
+      "resolved": "https://registry.npmjs.org/@next/swc-linux-arm64-gnu/-/swc-linux-arm64-gnu-14.2.15.tgz",
+      "integrity": "sha512-3Bwv4oc08ONiQ3FiOLKT72Q+ndEMyLNsc/D3qnLMbtUYTQAmkx9E/JRu0DBpHxNddBmNT5hxz1mYBphJ3mfrrw==",
+      "cpu": [
+        "arm64"
+      ],
+      "libc": [
+        "glibc"
+      ],
+      "license": "MIT",
+      "optional": true,
+      "os": [
+        "linux"
+      ],
+      "engines": {
+        "node": ">= 10"
+      }
+    },
+    "node_modules/@next/swc-linux-arm64-musl": {
+      "version": "14.2.15",
+      "resolved": "https://registry.npmjs.org/@next/swc-linux-arm64-musl/-/swc-linux-arm64-musl-14.2.15.tgz",
+      "integrity": "sha512-k5xf/tg1FBv/M4CMd8S+JL3uV9BnnRmoe7F+GWC3DxkTCD9aewFRH1s5rJ1zkzDa+Do4zyN8qD0N8c84Hu96FQ==",
+      "cpu": [
+        "arm64"
+      ],
+      "libc": [
+        "musl"
+      ],
+      "license": "MIT",
+      "optional": true,
+      "os": [
+        "linux"
+      ],
+      "engines": {
+        "node": ">= 10"
+      }
+    },
+    "node_modules/@next/swc-linux-x64-gnu": {
+      "version": "14.2.15",
+      "resolved": "https://registry.npmjs.org/@next/swc-linux-x64-gnu/-/swc-linux-x64-gnu-14.2.15.tgz",
+      "integrity": "sha512-kE6q38hbrRbKEkkVn62reLXhThLRh6/TvgSP56GkFNhU22TbIrQDEMrO7j0IcQHcew2wfykq8lZyHFabz0oBrA==",
+      "cpu": [
+        "x64"
+      ],
+      "libc": [
+        "glibc"
+      ],
+      "license": "MIT",
+      "optional": true,
+      "os": [
+        "linux"
+      ],
+      "engines": {
+        "node": ">= 10"
+      }
+    },
+    "node_modules/@next/swc-linux-x64-musl": {
+      "version": "14.2.15",
+      "resolved": "https://registry.npmjs.org/@next/swc-linux-x64-musl/-/swc-linux-x64-musl-14.2.15.tgz",
+      "integrity": "sha512-PZ5YE9ouy/IdO7QVJeIcyLn/Rc4ml9M2G4y3kCM9MNf1YKvFY4heg3pVa/jQbMro+tP6yc4G2o9LjAz1zxD7tQ==",
+      "cpu": [
+        "x64"
+      ],
+      "libc": [
+        "musl"
+      ],
+      "license": "MIT",
+      "optional": true,
+      "os": [
+        "linux"
+      ],
+      "engines": {
+        "node": ">= 10"
+      }
+    },
+    "node_modules/@next/swc-win32-arm64-msvc": {
+      "version": "14.2.15",
+      "resolved": "https://registry.npmjs.org/@next/swc-win32-arm64-msvc/-/swc-win32-arm64-msvc-14.2.15.tgz",
+      "integrity": "sha512-2raR16703kBvYEQD9HNLyb0/394yfqzmIeyp2nDzcPV4yPjqNUG3ohX6jX00WryXz6s1FXpVhsCo3i+g4RUX+g==",
+      "cpu": [
+        "arm64"
+      ],
+      "license": "MIT",
+      "optional": true,
+      "os": [
+        "win32"
+      ],
+      "engines": {
+        "node": ">= 10"
+      }
+    },
+    "node_modules/@next/swc-win32-ia32-msvc": {
+      "version": "14.2.15",
+      "resolved": "https://registry.npmjs.org/@next/swc-win32-ia32-msvc/-/swc-win32-ia32-msvc-14.2.15.tgz",
+      "integrity": "sha512-fyTE8cklgkyR1p03kJa5zXEaZ9El+kDNM5A+66+8evQS5e/6v0Gk28LqA0Jet8gKSOyP+OTm/tJHzMlGdQerdQ==",
+      "cpu": [
+        "ia32"
+      ],
+      "license": "MIT",
+      "optional": true,
+      "os": [
+        "win32"
+      ],
+      "engines": {
+        "node": ">= 10"
+      }
+    },
+    "node_modules/@next/swc-win32-x64-msvc": {
+      "version": "14.2.15",
+      "resolved": "https://registry.npmjs.org/@next/swc-win32-x64-msvc/-/swc-win32-x64-msvc-14.2.15.tgz",
+      "integrity": "sha512-SzqGbsLsP9OwKNUG9nekShTwhj6JSB9ZLMWQ8g1gG6hdE5gQLncbnbymrwy2yVmH9nikSLYRYxYMFu78Ggp7/g==",
+      "cpu": [
+        "x64"
+      ],
+      "license": "MIT",
+      "optional": true,
+      "os": [
+        "win32"
+      ],
+      "engines": {
+        "node": ">= 10"
+      }
+    },
+    "node_modules/@nodelib/fs.scandir": {
+      "version": "2.1.5",
+      "resolved": "https://registry.npmjs.org/@nodelib/fs.scandir/-/fs.scandir-2.1.5.tgz",
+      "integrity": "sha512-vq24Bq3ym5HEQm2NKCr3yXDwjc7vTsEThRDnkp2DK9p1uqLR+DHurm/NOTo0KG7HYHU7eppKZj3MyqYuMBf62g==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "@nodelib/fs.stat": "2.0.5",
+        "run-parallel": "^1.1.9"
+      },
+      "engines": {
+        "node": ">= 8"
+      }
+    },
+    "node_modules/@nodelib/fs.stat": {
+      "version": "2.0.5",
+      "resolved": "https://registry.npmjs.org/@nodelib/fs.stat/-/fs.stat-2.0.5.tgz",
+      "integrity": "sha512-RkhPPp2zrqDAQA/2jNhnztcPAlv64XdhIp7a7454A5ovI7Bukxgt7MX7udwAu3zg1DcpPU0rz3VV1SeaqvY4+A==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">= 8"
+      }
+    },
+    "node_modules/@nodelib/fs.walk": {
+      "version": "1.2.8",
+      "resolved": "https://registry.npmjs.org/@nodelib/fs.walk/-/fs.walk-1.2.8.tgz",
+      "integrity": "sha512-oGB+UxlgWcgQkgwo8GcEGwemoTFt3FIO9ababBmaGwXIoBKZ+GTy0pP185beGg7Llih/NSHSV2XAs1lnznocSg==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "@nodelib/fs.scandir": "2.1.5",
+        "fastq": "^1.6.0"
+      },
+      "engines": {
+        "node": ">= 8"
+      }
+    },
+    "node_modules/@swc/counter": {
+      "version": "0.1.3",
+      "resolved": "https://registry.npmjs.org/@swc/counter/-/counter-0.1.3.tgz",
+      "integrity": "sha512-e2BR4lsJkkRlKZ/qCHPw9ZaSxc0MVUd7gtbtaB7aMvHeJVYe8sOB8DBZkP2DtISHGSku9sCK6T6cnY0CtXrOCQ==",
+      "license": "Apache-2.0"
+    },
+    "node_modules/@swc/helpers": {
+      "version": "0.5.5",
+      "resolved": "https://registry.npmjs.org/@swc/helpers/-/helpers-0.5.5.tgz",
+      "integrity": "sha512-KGYxvIOXcceOAbEk4bi/dVLEK9z8sZ0uBB3Il5b1rhfClSpcX0yfRO0KmTkqR2cnQDymwLB+25ZyMzICg/cm/A==",
+      "license": "Apache-2.0",
+      "dependencies": {
+        "@swc/counter": "^0.1.3",
+        "tslib": "^2.4.0"
+      }
+    },
+    "node_modules/@types/d3-array": {
+      "version": "3.2.2",
+      "resolved": "https://registry.npmjs.org/@types/d3-array/-/d3-array-3.2.2.tgz",
+      "integrity": "sha512-hOLWVbm7uRza0BYXpIIW5pxfrKe0W+D5lrFiAEYR+pb6w3N2SwSMaJbXdUfSEv+dT4MfHBLtn5js0LAWaO6otw==",
+      "license": "MIT"
+    },
+    "node_modules/@types/d3-color": {
+      "version": "3.1.3",
+      "resolved": "https://registry.npmjs.org/@types/d3-color/-/d3-color-3.1.3.tgz",
+      "integrity": "sha512-iO90scth9WAbmgv7ogoq57O9YpKmFBbmoEoCHDB2xMBY0+/KVrqAaCDyCE16dUspeOvIxFFRI+0sEtqDqy2b4A==",
+      "license": "MIT"
+    },
+    "node_modules/@types/d3-ease": {
+      "version": "3.0.2",
+      "resolved": "https://registry.npmjs.org/@types/d3-ease/-/d3-ease-3.0.2.tgz",
+      "integrity": "sha512-NcV1JjO5oDzoK26oMzbILE6HW7uVXOHLQvHshBUW4UMdZGfiY6v5BeQwh9a9tCzv+CeefZQHJt5SRgK154RtiA==",
+      "license": "MIT"
+    },
+    "node_modules/@types/d3-interpolate": {
+      "version": "3.0.4",
+      "resolved": "https://registry.npmjs.org/@types/d3-interpolate/-/d3-interpolate-3.0.4.tgz",
+      "integrity": "sha512-mgLPETlrpVV1YRJIglr4Ez47g7Yxjl1lj7YKsiMCb27VJH9W8NVM6Bb9d8kkpG/uAQS5AmbA48q2IAolKKo1MA==",
+      "license": "MIT",
+      "dependencies": {
+        "@types/d3-color": "*"
+      }
+    },
+    "node_modules/@types/d3-path": {
+      "version": "3.1.1",
+      "resolved": "https://registry.npmjs.org/@types/d3-path/-/d3-path-3.1.1.tgz",
+      "integrity": "sha512-VMZBYyQvbGmWyWVea0EHs/BwLgxc+MKi1zLDCONksozI4YJMcTt8ZEuIR4Sb1MMTE8MMW49v0IwI5+b7RmfWlg==",
+      "license": "MIT"
+    },
+    "node_modules/@types/d3-scale": {
+      "version": "4.0.9",
+      "resolved": "https://registry.npmjs.org/@types/d3-scale/-/d3-scale-4.0.9.tgz",
+      "integrity": "sha512-dLmtwB8zkAeO/juAMfnV+sItKjlsw2lKdZVVy6LRr0cBmegxSABiLEpGVmSJJ8O08i4+sGR6qQtb6WtuwJdvVw==",
+      "license": "MIT",
+      "dependencies": {
+        "@types/d3-time": "*"
+      }
+    },
+    "node_modules/@types/d3-shape": {
+      "version": "3.2.0",
+      "resolved": "https://registry.npmjs.org/@types/d3-shape/-/d3-shape-3.2.0.tgz",
+      "integrity": "sha512-kVd74ta9eof3eJOvbNd1vGKS/XERRyQbT26Og63hIsvDO84cjD5gEOhsXf26w3FSoNlPVz84DOFcKv/oou+fMw==",
+      "license": "MIT",
+      "dependencies": {
+        "@types/d3-path": "*"
+      }
+    },
+    "node_modules/@types/d3-time": {
+      "version": "3.0.4",
+      "resolved": "https://registry.npmjs.org/@types/d3-time/-/d3-time-3.0.4.tgz",
+      "integrity": "sha512-yuzZug1nkAAaBlBBikKZTgzCeA+k1uy4ZFwWANOfKw5z5LRhV0gNA7gNkKm7HoK+HRN0wX3EkxGk0fpbWhmB7g==",
+      "license": "MIT"
+    },
+    "node_modules/@types/d3-timer": {
+      "version": "3.0.2",
+      "resolved": "https://registry.npmjs.org/@types/d3-timer/-/d3-timer-3.0.2.tgz",
+      "integrity": "sha512-Ps3T8E8dZDam6fUyNiMkekK3XUsaUEik+idO9/YjPtfj2qruF8tFBXS7XhtE4iIXBLxhmLjP3SXpLhVf21I9Lw==",
+      "license": "MIT"
+    },
+    "node_modules/@types/node": {
+      "version": "20.19.43",
+      "resolved": "https://registry.npmjs.org/@types/node/-/node-20.19.43.tgz",
+      "integrity": "sha512-6oYBAi5ikg4Pl+kGsoYtawUMBT2zZMCvPNF7pVLnHZfd1zf38DRiWn/gT01RYCdUqkv7Fhr+C9ot4/tb+2sVvA==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "undici-types": "~6.21.0"
+      }
+    },
+    "node_modules/@types/prop-types": {
+      "version": "15.7.15",
+      "resolved": "https://registry.npmjs.org/@types/prop-types/-/prop-types-15.7.15.tgz",
+      "integrity": "sha512-F6bEyamV9jKGAFBEmlQnesRPGOQqS2+Uwi0Em15xenOxHaf2hv6L8YCVn3rPdPJOiJfPiCnLIRyvwVaqMY3MIw==",
+      "devOptional": true,
+      "license": "MIT"
+    },
+    "node_modules/@types/react": {
+      "version": "18.3.31",
+      "resolved": "https://registry.npmjs.org/@types/react/-/react-18.3.31.tgz",
+      "integrity": "sha512-vfEqpXTvwT91yhmwdfouStN2hSKwTvyRs8qpLfADyrq/kxDw0hZM7Wk9Ug1FELj8hIby+S/+kQCSRFF32nv2Qw==",
+      "devOptional": true,
+      "license": "MIT",
+      "dependencies": {
+        "@types/prop-types": "*",
+        "csstype": "^3.2.2"
+      }
+    },
+    "node_modules/agent-base": {
+      "version": "6.0.2",
+      "resolved": "https://registry.npmjs.org/agent-base/-/agent-base-6.0.2.tgz",
+      "integrity": "sha512-RZNwNclF7+MS/8bDg70amg32dyeZGZxiDuQmZxKLAlQjr3jGyLx+4Kkk58UO7D2QdgFIQCovuSuZESne6RG6XQ==",
+      "license": "MIT",
+      "dependencies": {
+        "debug": "4"
+      },
+      "engines": {
+        "node": ">= 6.0.0"
+      }
+    },
+    "node_modules/any-promise": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/any-promise/-/any-promise-1.3.0.tgz",
+      "integrity": "sha512-7UvmKalWRt1wgjL1RrGxoSJW/0QZFIegpeGvZG9kjp8vrRu55XTHbwnqq2GpXm9uLbcuhxm3IqX9OB4MZR1b2A==",
+      "dev": true,
+      "license": "MIT"
+    },
+    "node_modules/anymatch": {
+      "version": "3.1.3",
+      "resolved": "https://registry.npmjs.org/anymatch/-/anymatch-3.1.3.tgz",
+      "integrity": "sha512-KMReFUr0B4t+D+OBkjR3KYqvocp2XaSzO55UcB6mgQMd3KbcE+mWTyvVV7D/zsdEbNnV6acZUutkiHQXvTr1Rw==",
+      "dev": true,
+      "license": "ISC",
+      "dependencies": {
+        "normalize-path": "^3.0.0",
+        "picomatch": "^2.0.4"
+      },
+      "engines": {
+        "node": ">= 8"
+      }
+    },
+    "node_modules/arg": {
+      "version": "5.0.2",
+      "resolved": "https://registry.npmjs.org/arg/-/arg-5.0.2.tgz",
+      "integrity": "sha512-PYjyFOLKQ9y57JvQ6QLo8dAgNqswh8M1RMJYdQduT6xbWSgK36P/Z/v+p888pM69jMMfS8Xd8F6I1kQ/I9HUGg==",
+      "dev": true,
+      "license": "MIT"
+    },
+    "node_modules/asynckit": {
+      "version": "0.4.0",
+      "resolved": "https://registry.npmjs.org/asynckit/-/asynckit-0.4.0.tgz",
+      "integrity": "sha512-Oei9OH4tRh0YqU3GxhX79dM/mwVgvbZJaSNaRk+bshkj0S5cfHcgYakreBjrHwatXKbz+IoIdYLxrKim2MjW0Q==",
+      "license": "MIT"
+    },
+    "node_modules/autoprefixer": {
+      "version": "10.6.2",
+      "resolved": "https://registry.npmjs.org/autoprefixer/-/autoprefixer-10.6.2.tgz",
+      "integrity": "sha512-VOw9/yGTGwPPgzFcODtcv6zhEPIeIWkRSe10L2ri2f5vZ7ID7lCt6jZzRF5/ubgOZ+szYydmEF5AYsA5jxX1tA==",
+      "dev": true,
+      "funding": [
+        {
+          "type": "opencollective",
+          "url": "https://opencollective.com/postcss/"
+        },
+        {
+          "type": "tidelift",
+          "url": "https://tidelift.com/funding/github/npm/autoprefixer"
+        },
+        {
+          "type": "github",
+          "url": "https://github.com/sponsors/ai"
+        }
+      ],
+      "license": "MIT",
+      "dependencies": {
+        "browserslist": "^4.28.9",
+        "caniuse-lite": "^1.0.30001810",
+        "fraction.js": "^5.3.4",
+        "picocolors": "^1.1.1",
+        "postcss-value-parser": "^4.2.0"
+      },
+      "bin": {
+        "autoprefixer": "bin/autoprefixer"
+      },
+      "engines": {
+        "node": "^10 || ^12 || >=14"
+      },
+      "peerDependencies": {
+        "postcss": "^8.1.0"
+      }
+    },
+    "node_modules/axios": {
+      "version": "1.21.0",
+      "resolved": "https://registry.npmjs.org/axios/-/axios-1.21.0.tgz",
+      "integrity": "sha512-YCzXMB53Q9PZBsh7yN7wtapit4WepwcHS2fP8QhGsBxSz5YtgYobV7GGlWlAJi+RxfU77GQTQi2DSLUma42EYA==",
+      "license": "MIT",
+      "dependencies": {
+        "follow-redirects": "^1.16.0",
+        "form-data": "^4.0.6",
+        "https-proxy-agent": "^5.0.1",
+        "proxy-from-env": "^2.1.0"
+      }
+    },
+    "node_modules/baseline-browser-mapping": {
+      "version": "2.11.34",
+      "resolved": "https://registry.npmjs.org/baseline-browser-mapping/-/baseline-browser-mapping-2.11.34.tgz",
+      "integrity": "sha512-Aqr8mA1kIvyJ3UY5YAY7ib8LSo1DmDMbMnVqGPtsKW1LxaFQFwn9Eb3yvq2fUKJsRvaXjnAV7R5osqETapzNiA==",
+      "dev": true,
+      "license": "Apache-2.0",
+      "bin": {
+        "baseline-browser-mapping": "dist/cli.cjs"
+      },
+      "engines": {
+        "node": ">=6.0.0"
+      }
+    },
+    "node_modules/binary-extensions": {
+      "version": "2.3.0",
+      "resolved": "https://registry.npmjs.org/binary-extensions/-/binary-extensions-2.3.0.tgz",
+      "integrity": "sha512-Ceh+7ox5qe7LJuLHoY0feh3pHuUDHAcRUeyL2VYghZwfpkNIy/+8Ocg0a3UuSoYzavmylwuLWQOf3hl0jjMMIw==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=8"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/sindresorhus"
+      }
+    },
+    "node_modules/braces": {
+      "version": "3.0.3",
+      "resolved": "https://registry.npmjs.org/braces/-/braces-3.0.3.tgz",
+      "integrity": "sha512-yQbXgO/OSZVD2IsiLlro+7Hf6Q18EJrKSEsdoMzKePKXct3gvD8oLcOQdIzGupr5Fj+EDe8gO/lxc1BzfMpxvA==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "fill-range": "^7.1.1"
+      },
+      "engines": {
+        "node": ">=8"
+      }
+    },
+    "node_modules/browserslist": {
+      "version": "4.29.5",
+      "resolved": "https://registry.npmjs.org/browserslist/-/browserslist-4.29.5.tgz",
+      "integrity": "sha512-khTmKu5NGYTotqcYo8Bew2k4RAE9PuXRSFRXG2lQBrCEQHyeQ/vX6gKMxfokwywBsLiXZMnHsmWMG1pnO8J7uQ==",
+      "dev": true,
+      "funding": [
+        {
+          "type": "opencollective",
+          "url": "https://opencollective.com/browserslist"
+        },
+        {
+          "type": "tidelift",
+          "url": "https://tidelift.com/funding/github/npm/browserslist"
+        },
+        {
+          "type": "github",
+          "url": "https://github.com/sponsors/ai"
+        }
+      ],
+      "license": "MIT",
+      "dependencies": {
+        "baseline-browser-mapping": "^2.11.33",
+        "caniuse-lite": "^1.0.30001819",
+        "electron-to-chromium": "^1.5.464",
+        "node-releases": "^2.0.60",
+        "update-browserslist-db": "^1.3.4"
+      },
+      "bin": {
+        "browserslist": "cli.js"
+      },
+      "engines": {
+        "node": "^6 || ^7 || ^8 || ^9 || ^10 || ^11 || ^12 || >=13.7"
+      }
+    },
+    "node_modules/busboy": {
+      "version": "1.6.0",
+      "resolved": "https://registry.npmjs.org/busboy/-/busboy-1.6.0.tgz",
+      "integrity": "sha512-8SFQbg/0hQ9xy3UNTB0YEnsNBbWfhf7RtnzpL7TkBiTBRfrQ9Fxcnz7VJsleJpyp6rVLvXiuORqjlHi5q+PYuA==",
+      "dependencies": {
+        "streamsearch": "^1.1.0"
+      },
+      "engines": {
+        "node": ">=10.16.0"
+      }
+    },
+    "node_modules/call-bind-apply-helpers": {
+      "version": "1.0.2",
+      "resolved": "https://registry.npmjs.org/call-bind-apply-helpers/-/call-bind-apply-helpers-1.0.2.tgz",
+      "integrity": "sha512-Sp1ablJ0ivDkSzjcaJdxEunN5/XvksFJ2sMBFfq6x0ryhQV/2b/KwFe21cMpmHtPOSij8K99/wSfoEuTObmuMQ==",
+      "license": "MIT",
+      "dependencies": {
+        "es-errors": "^1.3.0",
+        "function-bind": "^1.1.2"
+      },
+      "engines": {
+        "node": ">= 0.4"
+      }
+    },
+    "node_modules/camelcase-css": {
+      "version": "2.0.1",
+      "resolved": "https://registry.npmjs.org/camelcase-css/-/camelcase-css-2.0.1.tgz",
+      "integrity": "sha512-QOSvevhslijgYwRx6Rv7zKdMF8lbRmx+uQGx2+vDc+KI/eBnsy9kit5aj23AgGu3pa4t9AgwbnXWqS+iOY+2aA==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">= 6"
+      }
+    },
+    "node_modules/caniuse-lite": {
+      "version": "1.0.30001820",
+      "resolved": "https://registry.npmjs.org/caniuse-lite/-/caniuse-lite-1.0.30001820.tgz",
+      "integrity": "sha512-gfWD6MxqVCqAOwmODfZf7DchWvlrA+SRdNX7ceLfg3xRqe5ssjjpF7EgslC/0tiLiNTajdaNN/q8c/5u/7Gz8w==",
+      "funding": [
+        {
+          "type": "opencollective",
+          "url": "https://opencollective.com/browserslist"
+        },
+        {
+          "type": "tidelift",
+          "url": "https://tidelift.com/funding/github/npm/caniuse-lite"
+        },
+        {
+          "type": "github",
+          "url": "https://github.com/sponsors/ai"
+        }
+      ],
+      "license": "CC-BY-4.0"
+    },
+    "node_modules/chokidar": {
+      "version": "3.6.0",
+      "resolved": "https://registry.npmjs.org/chokidar/-/chokidar-3.6.0.tgz",
+      "integrity": "sha512-7VT13fmjotKpGipCW9JEQAusEPE+Ei8nl6/g4FBAmIm0GOOLMua9NDDo/DWp0ZAxCr3cPq5ZpBqmPAQgDda2Pw==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "anymatch": "~3.1.2",
+        "braces": "~3.0.2",
+        "glob-parent": "~5.1.2",
+        "is-binary-path": "~2.1.0",
+        "is-glob": "~4.0.1",
+        "normalize-path": "~3.0.0",
+        "readdirp": "~3.6.0"
+      },
+      "engines": {
+        "node": ">= 8.10.0"
+      },
+      "funding": {
+        "url": "https://paulmillr.com/funding/"
+      },
+      "optionalDependencies": {
+        "fsevents": "~2.3.2"
+      }
+    },
+    "node_modules/chokidar/node_modules/glob-parent": {
+      "version": "5.1.2",
+      "resolved": "https://registry.npmjs.org/glob-parent/-/glob-parent-5.1.2.tgz",
+      "integrity": "sha512-AOIgSQCepiJYwP3ARnGx+5VnTu2HBYdzbGP45eLw1vr3zB3vZLeyed1sC9hnbcOc9/SrMyM5RPQrkGz4aS9Zow==",
+      "dev": true,
+      "license": "ISC",
+      "dependencies": {
+        "is-glob": "^4.0.1"
+      },
+      "engines": {
+        "node": ">= 6"
+      }
+    },
+    "node_modules/client-only": {
+      "version": "0.0.1",
+      "resolved": "https://registry.npmjs.org/client-only/-/client-only-0.0.1.tgz",
+      "integrity": "sha512-IV3Ou0jSMzZrd3pZ48nLkT9DA7Ag1pnPzaiQhpW7c3RbcqqzvzzVu+L8gfqMp/8IM2MQtSiqaCxrrcfu8I8rMA==",
+      "license": "MIT"
+    },
+    "node_modules/clsx": {
+      "version": "2.1.1",
+      "resolved": "https://registry.npmjs.org/clsx/-/clsx-2.1.1.tgz",
+      "integrity": "sha512-eYm0QWBtUrBWZWG0d386OGAw16Z995PiOVo2B7bjWSbHedGl5e0ZWaq65kOGgUSNesEIDkB9ISbTg/JK9dhCZA==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=6"
+      }
+    },
+    "node_modules/combined-stream": {
+      "version": "1.0.8",
+      "resolved": "https://registry.npmjs.org/combined-stream/-/combined-stream-1.0.8.tgz",
+      "integrity": "sha512-FQN4MRfuJeHf7cBbBMJFXhKSDq+2kAArBlmRBvcvFE5BB1HZKXtSFASDhdlz9zOYwxh8lDdnvmMOe/+5cdoEdg==",
+      "license": "MIT",
+      "dependencies": {
+        "delayed-stream": "~1.0.0"
+      },
+      "engines": {
+        "node": ">= 0.8"
+      }
+    },
+    "node_modules/commander": {
+      "version": "4.1.1",
+      "resolved": "https://registry.npmjs.org/commander/-/commander-4.1.1.tgz",
+      "integrity": "sha512-NOKm8xhkzAjzFx8B2v5OAHT+u5pRQc2UCa2Vq9jYL/31o2wi9mxBA7LIFs3sV5VSC49z6pEhfbMULvShKj26WA==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">= 6"
+      }
+    },
+    "node_modules/cssesc": {
+      "version": "3.0.0",
+      "resolved": "https://registry.npmjs.org/cssesc/-/cssesc-3.0.0.tgz",
+      "integrity": "sha512-/Tb/JcjK111nNScGob5MNtsntNM1aCNUDipB/TkwZFhyDrrE47SOx/18wF2bbjgc3ZzCSKW1T5nt5EbFoAz/Vg==",
+      "dev": true,
+      "license": "MIT",
+      "bin": {
+        "cssesc": "bin/cssesc"
+      },
+      "engines": {
+        "node": ">=4"
+      }
+    },
+    "node_modules/csstype": {
+      "version": "3.2.3",
+      "resolved": "https://registry.npmjs.org/csstype/-/csstype-3.2.3.tgz",
+      "integrity": "sha512-z1HGKcYy2xA8AGQfwrn0PAy+PB7X/GSj3UVJW9qKyn43xWa+gl5nXmU4qqLMRzWVLFC8KusUX8T/0kCiOYpAIQ==",
+      "license": "MIT"
+    },
+    "node_modules/d3-array": {
+      "version": "3.2.4",
+      "resolved": "https://registry.npmjs.org/d3-array/-/d3-array-3.2.4.tgz",
+      "integrity": "sha512-tdQAmyA18i4J7wprpYq8ClcxZy3SC31QMeByyCFyRt7BVHdREQZ5lpzoe5mFEYZUWe+oq8HBvk9JjpibyEV4Jg==",
+      "license": "ISC",
+      "dependencies": {
+        "internmap": "1 - 2"
+      },
+      "engines": {
+        "node": ">=12"
+      }
+    },
+    "node_modules/d3-color": {
+      "version": "3.1.0",
+      "resolved": "https://registry.npmjs.org/d3-color/-/d3-color-3.1.0.tgz",
+      "integrity": "sha512-zg/chbXyeBtMQ1LbD/WSoW2DpC3I0mpmPdW+ynRTj/x2DAWYrIY7qeZIHidozwV24m4iavr15lNwIwLxRmOxhA==",
+      "license": "ISC",
+      "engines": {
+        "node": ">=12"
+      }
+    },
+    "node_modules/d3-ease": {
+      "version": "3.0.1",
+      "resolved": "https://registry.npmjs.org/d3-ease/-/d3-ease-3.0.1.tgz",
+      "integrity": "sha512-wR/XK3D3XcLIZwpbvQwQ5fK+8Ykds1ip7A2Txe0yxncXSdq1L9skcG7blcedkOX+ZcgxGAmLX1FrRGbADwzi0w==",
+      "license": "BSD-3-Clause",
+      "engines": {
+        "node": ">=12"
+      }
+    },
+    "node_modules/d3-format": {
+      "version": "3.1.2",
+      "resolved": "https://registry.npmjs.org/d3-format/-/d3-format-3.1.2.tgz",
+      "integrity": "sha512-AJDdYOdnyRDV5b6ArilzCPPwc1ejkHcoyFarqlPqT7zRYjhavcT3uSrqcMvsgh2CgoPbK3RCwyHaVyxYcP2Arg==",
+      "license": "ISC",
+      "engines": {
+        "node": ">=12"
+      }
+    },
+    "node_modules/d3-interpolate": {
+      "version": "3.0.1",
+      "resolved": "https://registry.npmjs.org/d3-interpolate/-/d3-interpolate-3.0.1.tgz",
+      "integrity": "sha512-3bYs1rOD33uo8aqJfKP3JWPAibgw8Zm2+L9vBKEHJ2Rg+viTR7o5Mmv5mZcieN+FRYaAOWX5SJATX6k1PWz72g==",
+      "license": "ISC",
+      "dependencies": {
+        "d3-color": "1 - 3"
+      },
+      "engines": {
+        "node": ">=12"
+      }
+    },
+    "node_modules/d3-path": {
+      "version": "3.1.0",
+      "resolved": "https://registry.npmjs.org/d3-path/-/d3-path-3.1.0.tgz",
+      "integrity": "sha512-p3KP5HCf/bvjBSSKuXid6Zqijx7wIfNW+J/maPs+iwR35at5JCbLUT0LzF1cnjbCHWhqzQTIN2Jpe8pRebIEFQ==",
+      "license": "ISC",
+      "engines": {
+        "node": ">=12"
+      }
+    },
+    "node_modules/d3-scale": {
+      "version": "4.0.2",
+      "resolved": "https://registry.npmjs.org/d3-scale/-/d3-scale-4.0.2.tgz",
+      "integrity": "sha512-GZW464g1SH7ag3Y7hXjf8RoUuAFIqklOAq3MRl4OaWabTFJY9PN/E1YklhXLh+OQ3fM9yS2nOkCoS+WLZ6kvxQ==",
+      "license": "ISC",
+      "dependencies": {
+        "d3-array": "2.10.0 - 3",
+        "d3-format": "1 - 3",
+        "d3-interpolate": "1.2.0 - 3",
+        "d3-time": "2.1.1 - 3",
+        "d3-time-format": "2 - 4"
+      },
+      "engines": {
+        "node": ">=12"
+      }
+    },
+    "node_modules/d3-shape": {
+      "version": "3.2.0",
+      "resolved": "https://registry.npmjs.org/d3-shape/-/d3-shape-3.2.0.tgz",
+      "integrity": "sha512-SaLBuwGm3MOViRq2ABk3eLoxwZELpH6zhl3FbAoJ7Vm1gofKx6El1Ib5z23NUEhF9AsGl7y+dzLe5Cw2AArGTA==",
+      "license": "ISC",
+      "dependencies": {
+        "d3-path": "^3.1.0"
+      },
+      "engines": {
+        "node": ">=12"
+      }
+    },
+    "node_modules/d3-time": {
+      "version": "3.1.0",
+      "resolved": "https://registry.npmjs.org/d3-time/-/d3-time-3.1.0.tgz",
+      "integrity": "sha512-VqKjzBLejbSMT4IgbmVgDjpkYrNWUYJnbCGo874u7MMKIWsILRX+OpX/gTk8MqjpT1A/c6HY2dCA77ZN0lkQ2Q==",
+      "license": "ISC",
+      "dependencies": {
+        "d3-array": "2 - 3"
+      },
+      "engines": {
+        "node": ">=12"
+      }
+    },
+    "node_modules/d3-time-format": {
+      "version": "4.1.0",
+      "resolved": "https://registry.npmjs.org/d3-time-format/-/d3-time-format-4.1.0.tgz",
+      "integrity": "sha512-dJxPBlzC7NugB2PDLwo9Q8JiTR3M3e4/XANkreKSUxF8vvXKqm1Yfq4Q5dl8budlunRVlUUaDUgFt7eA8D6NLg==",
+      "license": "ISC",
+      "dependencies": {
+        "d3-time": "1 - 3"
+      },
+      "engines": {
+        "node": ">=12"
+      }
+    },
+    "node_modules/d3-timer": {
+      "version": "3.0.1",
+      "resolved": "https://registry.npmjs.org/d3-timer/-/d3-timer-3.0.1.tgz",
+      "integrity": "sha512-ndfJ/JxxMd3nw31uyKoY2naivF+r29V+Lc0svZxe1JvvIRmi8hUsrMvdOwgS1o6uBHmiz91geQ0ylPP0aj1VUA==",
+      "license": "ISC",
+      "engines": {
+        "node": ">=12"
+      }
+    },
+    "node_modules/debug": {
+      "version": "4.4.3",
+      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
+      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+      "license": "MIT",
+      "dependencies": {
+        "ms": "^2.1.3"
+      },
+      "engines": {
+        "node": ">=6.0"
+      },
+      "peerDependenciesMeta": {
+        "supports-color": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/decimal.js-light": {
+      "version": "2.5.1",
+      "resolved": "https://registry.npmjs.org/decimal.js-light/-/decimal.js-light-2.5.1.tgz",
+      "integrity": "sha512-qIMFpTMZmny+MMIitAB6D7iVPEorVw6YQRWkvarTkT4tBeSLLiHzcwj6q0MmYSFCiVpiqPJTJEYIrpcPzVEIvg==",
+      "license": "MIT"
+    },
+    "node_modules/delayed-stream": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/delayed-stream/-/delayed-stream-1.0.0.tgz",
+      "integrity": "sha512-ZySD7Nf91aLB0RxL4KGrKHBXl7Eds1DAmEdcoVawXnLD7SDhpNgtuII2aAkg7a7QS41jxPSZ17p4VdGnMHk3MQ==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=0.4.0"
+      }
+    },
+    "node_modules/dequal": {
+      "version": "2.0.3",
+      "resolved": "https://registry.npmjs.org/dequal/-/dequal-2.0.3.tgz",
+      "integrity": "sha512-0je+qPKHEMohvfRTCEo3CrPG6cAzAYgmzKyxRiYSSDkS6eGJdyVJm7WaYA5ECaAD9wLB2T4EEeymA5aFVcYXCA==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=6"
+      }
+    },
+    "node_modules/didyoumean": {
+      "version": "1.2.2",
+      "resolved": "https://registry.npmjs.org/didyoumean/-/didyoumean-1.2.2.tgz",
+      "integrity": "sha512-gxtyfqMg7GKyhQmb056K7M3xszy/myH8w+B4RT+QXBQsvAOdc3XymqDDPHx1BgPgsdAA5SIifona89YtRATDzw==",
+      "dev": true,
+      "license": "Apache-2.0"
+    },
+    "node_modules/dlv": {
+      "version": "1.1.3",
+      "resolved": "https://registry.npmjs.org/dlv/-/dlv-1.1.3.tgz",
+      "integrity": "sha512-+HlytyjlPKnIG8XuRG8WvmBP8xs8P71y+SKKS6ZXWoEgLuePxtDoUEiH7WkdePWrQ5JBpE6aoVqfZfJUQkjXwA==",
+      "dev": true,
+      "license": "MIT"
+    },
+    "node_modules/dom-helpers": {
+      "version": "5.2.1",
+      "resolved": "https://registry.npmjs.org/dom-helpers/-/dom-helpers-5.2.1.tgz",
+      "integrity": "sha512-nRCa7CK3VTrM2NmGkIy4cbK7IZlgBE/PYMn55rrXefr5xXDP0LdtfPnblFDoVdcAfslJ7or6iqAUnx0CCGIWQA==",
+      "license": "MIT",
+      "dependencies": {
+        "@babel/runtime": "^7.8.7",
+        "csstype": "^3.0.2"
+      }
+    },
+    "node_modules/dunder-proto": {
+      "version": "1.0.1",
+      "resolved": "https://registry.npmjs.org/dunder-proto/-/dunder-proto-1.0.1.tgz",
+      "integrity": "sha512-KIN/nDJBQRcXw0MLVhZE9iQHmG68qAVIBg9CqmUYjmQIhgij9U5MFvrqkUL5FbtyyzZuOeOt0zdeRe4UY7ct+A==",
+      "license": "MIT",
+      "dependencies": {
+        "call-bind-apply-helpers": "^1.0.1",
+        "es-errors": "^1.3.0",
+        "gopd": "^1.2.0"
+      },
+      "engines": {
+        "node": ">= 0.4"
+      }
+    },
+    "node_modules/electron-to-chromium": {
+      "version": "1.5.472",
+      "resolved": "https://registry.npmjs.org/electron-to-chromium/-/electron-to-chromium-1.5.472.tgz",
+      "integrity": "sha512-s4+nfT29b0FKpVKoaIxl2pWsoNcn7A/nMPSrxayw4T3BsmPeV2lF9Y06BsAQeMGhCTQ4nYJ5XST7jkqe4ZEqFw==",
+      "dev": true,
+      "license": "ISC"
+    },
+    "node_modules/es-define-property": {
+      "version": "1.0.1",
+      "resolved": "https://registry.npmjs.org/es-define-property/-/es-define-property-1.0.1.tgz",
+      "integrity": "sha512-e3nRfgfUZ4rNGL232gUgX06QNyyez04KdjFrF+LTRoOXmrOgFKDg4BCdsjW8EnT69eqdYGmRpJwiPVYNrCaW3g==",
+      "license": "MIT",
+      "engines": {
+        "node": ">= 0.4"
+      }
+    },
+    "node_modules/es-errors": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/es-errors/-/es-errors-1.3.0.tgz",
+      "integrity": "sha512-Zf5H2Kxt2xjTvbJvP2ZWLEICxA6j+hAmMzIlypy4xcBg1vKVnx89Wy0GbS+kf5cwCVFFzdCFh2XSCFNULS6csw==",
+      "license": "MIT",
+      "engines": {
+        "node": ">= 0.4"
+      }
+    },
+    "node_modules/es-object-atoms": {
+      "version": "1.1.2",
+      "resolved": "https://registry.npmjs.org/es-object-atoms/-/es-object-atoms-1.1.2.tgz",
+      "integrity": "sha512-HWcBoN6NileqtSydK2FqHbS/LoDd2pqrnQHLyJzBj4kOp/ky2MWMN694xOfkK8/SnUsW2DH7EfyVlydKCsm1Zw==",
+      "license": "MIT",
+      "dependencies": {
+        "es-errors": "^1.3.0"
+      },
+      "engines": {
+        "node": ">= 0.4"
+      }
+    },
+    "node_modules/es-set-tostringtag": {
+      "version": "2.1.0",
+      "resolved": "https://registry.npmjs.org/es-set-tostringtag/-/es-set-tostringtag-2.1.0.tgz",
+      "integrity": "sha512-j6vWzfrGVfyXxge+O0x5sh6cvxAog0a/4Rdd2K36zCMV5eJ+/+tOAngRO8cODMNWbVRdVlmGZQL2YS3yR8bIUA==",
+      "license": "MIT",
+      "dependencies": {
+        "es-errors": "^1.3.0",
+        "get-intrinsic": "^1.2.6",
+        "has-tostringtag": "^1.0.2",
+        "hasown": "^2.0.2"
+      },
+      "engines": {
+        "node": ">= 0.4"
+      }
+    },
+    "node_modules/escalade": {
+      "version": "3.2.0",
+      "resolved": "https://registry.npmjs.org/escalade/-/escalade-3.2.0.tgz",
+      "integrity": "sha512-WUj2qlxaQtO4g6Pq5c29GTcWGDyd8itL8zTlipgECz3JesAiiOKotd8JU6otB3PACgG6xkJUyVhboMS+bje/jA==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=6"
+      }
+    },
+    "node_modules/eventemitter3": {
+      "version": "4.0.7",
+      "resolved": "https://registry.npmjs.org/eventemitter3/-/eventemitter3-4.0.7.tgz",
+      "integrity": "sha512-8guHBZCwKnFhYdHr2ysuRWErTwhoN2X8XELRlrRwpmfeY2jjuUN4taQMsULKUVo1K4DvZl+0pgfyoysHxvmvEw==",
+      "license": "MIT"
+    },
+    "node_modules/fast-equals": {
+      "version": "5.4.5",
+      "resolved": "https://registry.npmjs.org/fast-equals/-/fast-equals-5.4.5.tgz",
+      "integrity": "sha512-yKEpcFuRPu/pTQL2VB8YKE2yFldrLlIsoWtJeBnAdqEhvu21OgkFT0C8njf/xYc2LSZGEr3K9JGjthHJxnVLvQ==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=6.0.0"
+      }
+    },
+    "node_modules/fast-glob": {
+      "version": "3.3.3",
+      "resolved": "https://registry.npmjs.org/fast-glob/-/fast-glob-3.3.3.tgz",
+      "integrity": "sha512-7MptL8U0cqcFdzIzwOTHoilX9x5BrNqye7Z/LuC7kCMRio1EMSyqRK3BEAUD7sXRq4iT4AzTVuZdhgQ2TCvYLg==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "@nodelib/fs.stat": "^2.0.2",
+        "@nodelib/fs.walk": "^1.2.3",
+        "glob-parent": "^5.1.2",
+        "merge2": "^1.3.0",
+        "micromatch": "^4.0.8"
+      },
+      "engines": {
+        "node": ">=8.6.0"
+      }
+    },
+    "node_modules/fast-glob/node_modules/glob-parent": {
+      "version": "5.1.2",
+      "resolved": "https://registry.npmjs.org/glob-parent/-/glob-parent-5.1.2.tgz",
+      "integrity": "sha512-AOIgSQCepiJYwP3ARnGx+5VnTu2HBYdzbGP45eLw1vr3zB3vZLeyed1sC9hnbcOc9/SrMyM5RPQrkGz4aS9Zow==",
+      "dev": true,
+      "license": "ISC",
+      "dependencies": {
+        "is-glob": "^4.0.1"
+      },
+      "engines": {
+        "node": ">= 6"
+      }
+    },
+    "node_modules/fastq": {
+      "version": "1.20.3",
+      "resolved": "https://registry.npmjs.org/fastq/-/fastq-1.20.3.tgz",
+      "integrity": "sha512-XKv5nnLs6nLF71NgiKJLIZFLkPyIEuOselLG7ujZnGrRfQK8HpvY+WqKhAJUAdLomwVHErVS4LfxFlPq0/FTAw==",
+      "dev": true,
+      "license": "ISC",
+      "dependencies": {
+        "reusify": "^1.0.4"
+      }
+    },
+    "node_modules/fill-range": {
+      "version": "7.1.1",
+      "resolved": "https://registry.npmjs.org/fill-range/-/fill-range-7.1.1.tgz",
+      "integrity": "sha512-YsGpe3WHLK8ZYi4tWDg2Jy3ebRz2rXowDxnld4bkQB00cc/1Zw9AWnC0i9ztDJitivtQvaI9KaLyKrc+hBW0yg==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "to-regex-range": "^5.0.1"
+      },
+      "engines": {
+        "node": ">=8"
+      }
+    },
+    "node_modules/follow-redirects": {
+      "version": "1.16.2",
+      "resolved": "https://registry.npmjs.org/follow-redirects/-/follow-redirects-1.16.2.tgz",
+      "integrity": "sha512-/kVP2U8z596Ia0gwFrwyIeo74ta5aVmSeU1FfAUMAmcEP5EP7zydmag3SLiN64NaRKef3lxsq7i/g7ltJQDGow==",
+      "funding": [
+        {
+          "type": "individual",
+          "url": "https://github.com/sponsors/RubenVerborgh"
+        }
+      ],
+      "license": "MIT",
+      "engines": {
+        "node": ">=4.0"
+      },
+      "peerDependenciesMeta": {
+        "debug": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/form-data": {
+      "version": "4.0.6",
+      "resolved": "https://registry.npmjs.org/form-data/-/form-data-4.0.6.tgz",
+      "integrity": "sha512-vKatAh4SlVfgbv+YtmhiRjhEMJsYpsG1Y2rMQtR+SVSbytsSD1YGzDIcrAJmdFec88u/+VoGmxnl+80gL1tRCQ==",
+      "license": "MIT",
+      "dependencies": {
+        "asynckit": "^0.4.0",
+        "combined-stream": "^1.0.8",
+        "es-set-tostringtag": "^2.1.0",
+        "hasown": "^2.0.4",
+        "mime-types": "^2.1.35"
+      },
+      "engines": {
+        "node": ">= 6"
+      }
+    },
+    "node_modules/fraction.js": {
+      "version": "5.3.4",
+      "resolved": "https://registry.npmjs.org/fraction.js/-/fraction.js-5.3.4.tgz",
+      "integrity": "sha512-1X1NTtiJphryn/uLQz3whtY6jK3fTqoE3ohKs0tT+Ujr1W59oopxmoEh7Lu5p6vBaPbgoM0bzveAW4Qi5RyWDQ==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": "*"
+      },
+      "funding": {
+        "type": "github",
+        "url": "https://github.com/sponsors/rawify"
+      }
+    },
+    "node_modules/fsevents": {
+      "version": "2.3.3",
+      "resolved": "https://registry.npmjs.org/fsevents/-/fsevents-2.3.3.tgz",
+      "integrity": "sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==",
+      "dev": true,
+      "hasInstallScript": true,
+      "license": "MIT",
+      "optional": true,
+      "os": [
+        "darwin"
+      ],
+      "engines": {
+        "node": "^8.16.0 || ^10.6.0 || >=11.0.0"
+      }
+    },
+    "node_modules/function-bind": {
+      "version": "1.1.2",
+      "resolved": "https://registry.npmjs.org/function-bind/-/function-bind-1.1.2.tgz",
+      "integrity": "sha512-7XHNxH7qX9xG5mIwxkhumTox/MIRNcOgDrxWsMt2pAr23WHp6MrRlN7FBSFpCpr+oVO0F744iUgR82nJMfG2SA==",
+      "license": "MIT",
+      "funding": {
+        "url": "https://github.com/sponsors/ljharb"
+      }
+    },
+    "node_modules/get-intrinsic": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/get-intrinsic/-/get-intrinsic-1.3.0.tgz",
+      "integrity": "sha512-9fSjSaos/fRIVIp+xSJlE6lfwhES7LNtKaCBIamHsjr2na1BiABJPo0mOjjz8GJDURarmCPGqaiVg5mfjb98CQ==",
+      "license": "MIT",
+      "dependencies": {
+        "call-bind-apply-helpers": "^1.0.2",
+        "es-define-property": "^1.0.1",
+        "es-errors": "^1.3.0",
+        "es-object-atoms": "^1.1.1",
+        "function-bind": "^1.1.2",
+        "get-proto": "^1.0.1",
+        "gopd": "^1.2.0",
+        "has-symbols": "^1.1.0",
+        "hasown": "^2.0.2",
+        "math-intrinsics": "^1.1.0"
+      },
+      "engines": {
+        "node": ">= 0.4"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/ljharb"
+      }
+    },
+    "node_modules/get-proto": {
+      "version": "1.0.1",
+      "resolved": "https://registry.npmjs.org/get-proto/-/get-proto-1.0.1.tgz",
+      "integrity": "sha512-sTSfBjoXBp89JvIKIefqw7U2CCebsc74kiY6awiGogKtoSGbgjYE/G/+l9sF3MWFPNc9IcoOC4ODfKHfxFmp0g==",
+      "license": "MIT",
+      "dependencies": {
+        "dunder-proto": "^1.0.1",
+        "es-object-atoms": "^1.0.0"
+      },
+      "engines": {
+        "node": ">= 0.4"
+      }
+    },
+    "node_modules/glob-parent": {
+      "version": "6.0.2",
+      "resolved": "https://registry.npmjs.org/glob-parent/-/glob-parent-6.0.2.tgz",
+      "integrity": "sha512-XxwI8EOhVQgWp6iDL+3b0r86f4d6AX6zSU55HfB4ydCEuXLXc5FcYeOu+nnGftS4TEju/11rt4KJPTMgbfmv4A==",
+      "dev": true,
+      "license": "ISC",
+      "dependencies": {
+        "is-glob": "^4.0.3"
+      },
+      "engines": {
+        "node": ">=10.13.0"
+      }
+    },
+    "node_modules/gopd": {
+      "version": "1.2.0",
+      "resolved": "https://registry.npmjs.org/gopd/-/gopd-1.2.0.tgz",
+      "integrity": "sha512-ZUKRh6/kUFoAiTAtTYPZJ3hw9wNxx+BIBOijnlG9PnrJsCcSjs1wyyD6vJpaYtgnzDrKYRSqf3OO6Rfa93xsRg==",
+      "license": "MIT",
+      "engines": {
+        "node": ">= 0.4"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/ljharb"
+      }
+    },
+    "node_modules/graceful-fs": {
+      "version": "4.2.11",
+      "resolved": "https://registry.npmjs.org/graceful-fs/-/graceful-fs-4.2.11.tgz",
+      "integrity": "sha512-RbJ5/jmFcNNCcDV5o9eTnBLJ/HszWV0P73bc+Ff4nS/rJj+YaS6IGyiOL0VoBYX+l1Wrl3k63h/KrH+nhJ0XvQ==",
+      "license": "ISC"
+    },
+    "node_modules/has-symbols": {
+      "version": "1.1.0",
+      "resolved": "https://registry.npmjs.org/has-symbols/-/has-symbols-1.1.0.tgz",
+      "integrity": "sha512-1cDNdwJ2Jaohmb3sg4OmKaMBwuC48sYni5HUw2DvsC8LjGTLK9h+eb1X6RyuOHe4hT0ULCW68iomhjUoKUqlPQ==",
+      "license": "MIT",
+      "engines": {
+        "node": ">= 0.4"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/ljharb"
+      }
+    },
+    "node_modules/has-tostringtag": {
+      "version": "1.0.2",
+      "resolved": "https://registry.npmjs.org/has-tostringtag/-/has-tostringtag-1.0.2.tgz",
+      "integrity": "sha512-NqADB8VjPFLM2V0VvHUewwwsw0ZWBaIdgo+ieHtK3hasLz4qeCRjYcqfB6AQrBggRKppKF8L52/VqdVsO47Dlw==",
+      "license": "MIT",
+      "dependencies": {
+        "has-symbols": "^1.0.3"
+      },
+      "engines": {
+        "node": ">= 0.4"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/ljharb"
+      }
+    },
+    "node_modules/hasown": {
+      "version": "2.0.4",
+      "resolved": "https://registry.npmjs.org/hasown/-/hasown-2.0.4.tgz",
+      "integrity": "sha512-T2UbfbBEF32wiepXIsMlTW9+dDYC6wMh/t/vYA4tuOMKqWz/n3vr1NFSxQiyP+zk2mXsoMA/i/7qV6LKut1t1A==",
+      "license": "MIT",
+      "dependencies": {
+        "function-bind": "^1.1.2"
+      },
+      "engines": {
+        "node": ">= 0.4"
+      }
+    },
+    "node_modules/https-proxy-agent": {
+      "version": "5.0.1",
+      "resolved": "https://registry.npmjs.org/https-proxy-agent/-/https-proxy-agent-5.0.1.tgz",
+      "integrity": "sha512-dFcAjpTQFgoLMzC2VwU+C/CbS7uRL0lWmxDITmqm7C+7F0Odmj6s9l6alZc6AELXhrnggM2CeWSXHGOdX2YtwA==",
+      "license": "MIT",
+      "dependencies": {
+        "agent-base": "6",
+        "debug": "4"
+      },
+      "engines": {
+        "node": ">= 6"
+      }
+    },
+    "node_modules/internmap": {
+      "version": "2.0.3",
+      "resolved": "https://registry.npmjs.org/internmap/-/internmap-2.0.3.tgz",
+      "integrity": "sha512-5Hh7Y1wQbvY5ooGgPbDaL5iYLAPzMTUrjMulskHLH6wnv/A+1q5rgEaiuqEjB+oxGXIVZs1FF+R/KPN3ZSQYYg==",
+      "license": "ISC",
+      "engines": {
+        "node": ">=12"
+      }
+    },
+    "node_modules/is-binary-path": {
+      "version": "2.1.0",
+      "resolved": "https://registry.npmjs.org/is-binary-path/-/is-binary-path-2.1.0.tgz",
+      "integrity": "sha512-ZMERYes6pDydyuGidse7OsHxtbI7WVeUEozgR/g7rd0xUimYNlvZRE/K2MgZTjWy725IfelLeVcEM97mmtRGXw==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "binary-extensions": "^2.0.0"
+      },
+      "engines": {
+        "node": ">=8"
+      }
+    },
+    "node_modules/is-core-module": {
+      "version": "2.17.0",
+      "resolved": "https://registry.npmjs.org/is-core-module/-/is-core-module-2.17.0.tgz",
+      "integrity": "sha512-J/vG0zBCbIKOQFfufSwyXdMrsohyJIUNkrnmo6WZGzoM7tr/lsbfW5b2BvisL6zsyMzK9UxV9L6c7AoFbyXHOA==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "hasown": "^2.0.4"
+      },
+      "engines": {
+        "node": ">= 0.4"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/ljharb"
+      }
+    },
+    "node_modules/is-extglob": {
+      "version": "2.1.1",
+      "resolved": "https://registry.npmjs.org/is-extglob/-/is-extglob-2.1.1.tgz",
+      "integrity": "sha512-SbKbANkN603Vi4jEZv49LeVJMn4yGwsbzZworEoyEiutsN3nJYdbO36zfhGJ6QEDpOZIFkDtnq5JRxmvl3jsoQ==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/is-glob": {
+      "version": "4.0.3",
+      "resolved": "https://registry.npmjs.org/is-glob/-/is-glob-4.0.3.tgz",
+      "integrity": "sha512-xelSayHH36ZgE7ZWhli7pW34hNbNl8Ojv5KVmkJD4hBdD3th8Tfk9vYasLM+mXWOZhFkgZfxhLSnrwRr4elSSg==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "is-extglob": "^2.1.1"
+      },
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/is-number": {
+      "version": "7.0.0",
+      "resolved": "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz",
+      "integrity": "sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=0.12.0"
+      }
+    },
+    "node_modules/jiti": {
+      "version": "1.21.7",
+      "resolved": "https://registry.npmjs.org/jiti/-/jiti-1.21.7.tgz",
+      "integrity": "sha512-/imKNG4EbWNrVjoNC/1H5/9GFy+tqjGBHCaSsN+P2RnPqjsLmv6UD3Ej+Kj8nBWaRAwyk7kK5ZUc+OEatnTR3A==",
+      "dev": true,
+      "license": "MIT",
+      "bin": {
+        "jiti": "bin/jiti.js"
+      }
+    },
+    "node_modules/js-tokens": {
+      "version": "4.0.0",
+      "resolved": "https://registry.npmjs.org/js-tokens/-/js-tokens-4.0.0.tgz",
+      "integrity": "sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==",
+      "license": "MIT"
+    },
+    "node_modules/lilconfig": {
+      "version": "3.1.4",
+      "resolved": "https://registry.npmjs.org/lilconfig/-/lilconfig-3.1.4.tgz",
+      "integrity": "sha512-zJZyBmQhArDRefuWTypZxwDpFDIYmrj8ypSBvwGD5P13Y95s6DjzKgu4DVdGbeQa5PDEsAOCAPNk4X+QOR006w==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=14"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/antonk52"
+      }
+    },
+    "node_modules/lines-and-columns": {
+      "version": "1.2.4",
+      "resolved": "https://registry.npmjs.org/lines-and-columns/-/lines-and-columns-1.2.4.tgz",
+      "integrity": "sha512-7ylylesZQ/PV29jhEDl3Ufjo6ZX7gCqJr5F7PKrqc93v7fzSymt1BpwEU8nAUXs8qzzvqhbjhK5QZg6Mt/HkBg==",
+      "dev": true,
+      "license": "MIT"
+    },
+    "node_modules/lodash": {
+      "version": "4.18.1",
+      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.18.1.tgz",
+      "integrity": "sha512-dMInicTPVE8d1e5otfwmmjlxkZoUpiVLwyeTdUsi/Caj/gfzzblBcCE5sRHV/AsjuCmxWrte2TNGSYuCeCq+0Q==",
+      "license": "MIT"
+    },
+    "node_modules/loose-envify": {
+      "version": "1.4.0",
+      "resolved": "https://registry.npmjs.org/loose-envify/-/loose-envify-1.4.0.tgz",
+      "integrity": "sha512-lyuxPGr/Wfhrlem2CL/UcnUc1zcqKAImBDzukY7Y5F/yQiNdko6+fRLevlw1HgMySw7f611UIY408EtxRSoK3Q==",
+      "license": "MIT",
+      "dependencies": {
+        "js-tokens": "^3.0.0 || ^4.0.0"
+      },
+      "bin": {
+        "loose-envify": "cli.js"
+      }
+    },
+    "node_modules/math-intrinsics": {
+      "version": "1.1.0",
+      "resolved": "https://registry.npmjs.org/math-intrinsics/-/math-intrinsics-1.1.0.tgz",
+      "integrity": "sha512-/IXtbwEk5HTPyEwyKX6hGkYXxM9nbj64B+ilVJnC/R6B0pH5G4V3b0pVbL7DBj4tkhBAppbQUlf6F6Xl9LHu1g==",
+      "license": "MIT",
+      "engines": {
+        "node": ">= 0.4"
+      }
+    },
+    "node_modules/merge2": {
+      "version": "1.4.1",
+      "resolved": "https://registry.npmjs.org/merge2/-/merge2-1.4.1.tgz",
+      "integrity": "sha512-8q7VEgMJW4J8tcfVPy8g09NcQwZdbwFEqhe/WZkoIzjn/3TGDwtOCYtXGxA3O8tPzpczCCDgv+P2P5y00ZJOOg==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">= 8"
+      }
+    },
+    "node_modules/micromatch": {
+      "version": "4.0.8",
+      "resolved": "https://registry.npmjs.org/micromatch/-/micromatch-4.0.8.tgz",
+      "integrity": "sha512-PXwfBhYu0hBCPw8Dn0E+WDYb7af3dSLVWKi3HGv84IdF4TyFoC0ysxFd0Goxw7nSv4T/PzEJQxsYsEiFCKo2BA==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "braces": "^3.0.3",
+        "picomatch": "^2.3.1"
+      },
+      "engines": {
+        "node": ">=8.6"
+      }
+    },
+    "node_modules/mime-db": {
+      "version": "1.52.0",
+      "resolved": "https://registry.npmjs.org/mime-db/-/mime-db-1.52.0.tgz",
+      "integrity": "sha512-sPU4uV7dYlvtWJxwwxHD0PuihVNiE7TyAbQ5SWxDCB9mUYvOgroQOwYQQOKPJ8CIbE+1ETVlOoK1UC2nU3gYvg==",
+      "license": "MIT",
+      "engines": {
+        "node": ">= 0.6"
+      }
+    },
+    "node_modules/mime-types": {
+      "version": "2.1.35",
+      "resolved": "https://registry.npmjs.org/mime-types/-/mime-types-2.1.35.tgz",
+      "integrity": "sha512-ZDY+bPm5zTTF+YpCrAU9nK0UgICYPT0QtT1NZWFv4s++TNkcgVaT0g6+4R2uI4MjQjzysHB1zxuWL50hzaeXiw==",
+      "license": "MIT",
+      "dependencies": {
+        "mime-db": "1.52.0"
+      },
+      "engines": {
+        "node": ">= 0.6"
+      }
+    },
+    "node_modules/ms": {
+      "version": "2.1.3",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+      "license": "MIT"
+    },
+    "node_modules/mz": {
+      "version": "2.7.0",
+      "resolved": "https://registry.npmjs.org/mz/-/mz-2.7.0.tgz",
+      "integrity": "sha512-z81GNO7nnYMEhrGh9LeymoE4+Yr0Wn5McHIZMK5cfQCl+NDX08sCZgUc9/6MHni9IWuFLm1Z3HTCXu2z9fN62Q==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "any-promise": "^1.0.0",
+        "object-assign": "^4.0.1",
+        "thenify-all": "^1.0.0"
+      }
+    },
+    "node_modules/nanoid": {
+      "version": "3.3.20",
+      "resolved": "https://registry.npmjs.org/nanoid/-/nanoid-3.3.20.tgz",
+      "integrity": "sha512-uKdg2G3GNCKQn9byYOpxbGqrT2fGO5KRt5J/8b3pok8rT6qxGWF6hxMyJiEYtAf+FVyYuD9hRaDqX5uPFYJ4ZQ==",
+      "funding": [
+        {
+          "type": "github",
+          "url": "https://github.com/sponsors/ai"
+        }
+      ],
+      "license": "MIT",
+      "bin": {
+        "nanoid": "bin/nanoid.cjs"
+      },
+      "engines": {
+        "node": "^10 || ^12 || ^13.7 || ^14 || >=15.0.1"
+      }
+    },
+    "node_modules/next": {
+      "version": "14.2.15",
+      "resolved": "https://registry.npmjs.org/next/-/next-14.2.15.tgz",
+      "integrity": "sha512-h9ctmOokpoDphRvMGnwOJAedT6zKhwqyZML9mDtspgf4Rh3Pn7UTYKqePNoDvhsWBAO5GoPNYshnAUGIazVGmw==",
+      "deprecated": "This version has a security vulnerability. Please upgrade to a patched version. See https://nextjs.org/blog/security-update-2025-12-11 for more details.",
+      "license": "MIT",
+      "dependencies": {
+        "@next/env": "14.2.15",
+        "@swc/helpers": "0.5.5",
+        "busboy": "1.6.0",
+        "caniuse-lite": "^1.0.30001579",
+        "graceful-fs": "^4.2.11",
+        "postcss": "8.4.31",
+        "styled-jsx": "5.1.1"
+      },
+      "bin": {
+        "next": "dist/bin/next"
+      },
+      "engines": {
+        "node": ">=18.17.0"
+      },
+      "optionalDependencies": {
+        "@next/swc-darwin-arm64": "14.2.15",
+        "@next/swc-darwin-x64": "14.2.15",
+        "@next/swc-linux-arm64-gnu": "14.2.15",
+        "@next/swc-linux-arm64-musl": "14.2.15",
+        "@next/swc-linux-x64-gnu": "14.2.15",
+        "@next/swc-linux-x64-musl": "14.2.15",
+        "@next/swc-win32-arm64-msvc": "14.2.15",
+        "@next/swc-win32-ia32-msvc": "14.2.15",
+        "@next/swc-win32-x64-msvc": "14.2.15"
+      },
+      "peerDependencies": {
+        "@opentelemetry/api": "^1.1.0",
+        "@playwright/test": "^1.41.2",
+        "react": "^18.2.0",
+        "react-dom": "^18.2.0",
+        "sass": "^1.3.0"
+      },
+      "peerDependenciesMeta": {
+        "@opentelemetry/api": {
+          "optional": true
+        },
+        "@playwright/test": {
+          "optional": true
+        },
+        "sass": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/next/node_modules/postcss": {
+      "version": "8.4.31",
+      "resolved": "https://registry.npmjs.org/postcss/-/postcss-8.4.31.tgz",
+      "integrity": "sha512-PS08Iboia9mts/2ygV3eLpY5ghnUcfLV/EXTOW1E2qYxJKGGBUtNjN76FYHnMs36RmARn41bC0AZmn+rR0OVpQ==",
+      "funding": [
+        {
+          "type": "opencollective",
+          "url": "https://opencollective.com/postcss/"
+        },
+        {
+          "type": "tidelift",
+          "url": "https://tidelift.com/funding/github/npm/postcss"
+        },
+        {
+          "type": "github",
+          "url": "https://github.com/sponsors/ai"
+        }
+      ],
+      "license": "MIT",
+      "dependencies": {
+        "nanoid": "^3.3.6",
+        "picocolors": "^1.0.0",
+        "source-map-js": "^1.0.2"
+      },
+      "engines": {
+        "node": "^10 || ^12 || >=14"
+      }
+    },
+    "node_modules/node-releases": {
+      "version": "2.0.63",
+      "resolved": "https://registry.npmjs.org/node-releases/-/node-releases-2.0.63.tgz",
+      "integrity": "sha512-6li2QanLsAXpIH2R6j77MzRyvOyrvdTqlKtO4CgBdHGNvN99ZZfyxszHc5o5+IZBWD5u6Hzwg83JoGXmqZNG9Q==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=18"
+      }
+    },
+    "node_modules/normalize-path": {
+      "version": "3.0.0",
+      "resolved": "https://registry.npmjs.org/normalize-path/-/normalize-path-3.0.0.tgz",
+      "integrity": "sha512-6eZs5Ls3WtCisHWp9S2GUy8dqkpGi4BVSz3GaqiE6ezub0512ESztXUwUB6C6IKbQkY2Pnb/mD4WYojCRwcwLA==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/object-assign": {
+      "version": "4.1.1",
+      "resolved": "https://registry.npmjs.org/object-assign/-/object-assign-4.1.1.tgz",
+      "integrity": "sha512-rJgTQnkUnH1sFw8yT6VSU3zD3sWmu6sZhIseY8VX+GRu3P6F7Fu+JNDoXfklElbLJSnc3FUQHVe4cU5hj+BcUg==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/object-hash": {
+      "version": "3.0.0",
+      "resolved": "https://registry.npmjs.org/object-hash/-/object-hash-3.0.0.tgz",
+      "integrity": "sha512-RSn9F68PjH9HqtltsSnqYC1XXoWe9Bju5+213R98cNGttag9q9yAOTzdbsqvIa7aNm5WffBZFpWYr2aWrklWAw==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">= 6"
+      }
+    },
+    "node_modules/path-parse": {
+      "version": "1.0.7",
+      "resolved": "https://registry.npmjs.org/path-parse/-/path-parse-1.0.7.tgz",
+      "integrity": "sha512-LDJzPVEEEPR+y48z93A0Ed0yXb8pAByGWo/k5YYdYgpY2/2EsOsksJrq7lOHxryrVOn1ejG6oAp8ahvOIQD8sw==",
+      "dev": true,
+      "license": "MIT"
+    },
+    "node_modules/picocolors": {
+      "version": "1.1.1",
+      "resolved": "https://registry.npmjs.org/picocolors/-/picocolors-1.1.1.tgz",
+      "integrity": "sha512-xceH2snhtb5M9liqDsmEw56le376mTZkEX/jEb/RxNFyegNul7eNslCXP9FDj/Lcu0X8KEyMceP2ntpaHrDEVA==",
+      "license": "ISC"
+    },
+    "node_modules/picomatch": {
+      "version": "2.3.2",
+      "resolved": "https://registry.npmjs.org/picomatch/-/picomatch-2.3.2.tgz",
+      "integrity": "sha512-V7+vQEJ06Z+c5tSye8S+nHUfI51xoXIXjHQ99cQtKUkQqqO1kO/KCJUfZXuB47h/YBlDhah2H3hdUGXn8ie0oA==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=8.6"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/jonschlinkert"
+      }
+    },
+    "node_modules/pirates": {
+      "version": "4.0.7",
+      "resolved": "https://registry.npmjs.org/pirates/-/pirates-4.0.7.tgz",
+      "integrity": "sha512-TfySrs/5nm8fQJDcBDuUng3VOUKsd7S+zqvbOTiGXHfxX4wK31ard+hoNuvkicM/2YFzlpDgABOevKSsB4G/FA==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">= 6"
+      }
+    },
+    "node_modules/postcss": {
+      "version": "8.5.32",
+      "resolved": "https://registry.npmjs.org/postcss/-/postcss-8.5.32.tgz",
+      "integrity": "sha512-LJlKCCAUFKOuZxipUdYw1NzIITEsPcgyOG9LkvRJvuKj/bRzbuRY0ARXvL0pWGpsZvn8jku+LMep2eU0seHp8g==",
+      "dev": true,
+      "funding": [
+        {
+          "type": "opencollective",
+          "url": "https://opencollective.com/postcss/"
+        },
+        {
+          "type": "tidelift",
+          "url": "https://tidelift.com/funding/github/npm/postcss"
+        },
+        {
+          "type": "github",
+          "url": "https://github.com/sponsors/ai"
+        }
+      ],
+      "license": "MIT",
+      "dependencies": {
+        "nanoid": "^3.3.20",
+        "picocolors": "^1.1.1",
+        "source-map-js": "^1.2.2"
+      },
+      "engines": {
+        "node": "^10 || ^12 || >=14"
+      }
+    },
+    "node_modules/postcss-import": {
+      "version": "15.1.0",
+      "resolved": "https://registry.npmjs.org/postcss-import/-/postcss-import-15.1.0.tgz",
+      "integrity": "sha512-hpr+J05B2FVYUAXHeK1YyI267J/dDDhMU6B6civm8hSY1jYJnBXxzKDKDswzJmtLHryrjhnDjqqp/49t8FALew==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "postcss-value-parser": "^4.0.0",
+        "read-cache": "^1.0.0",
+        "resolve": "^1.1.7"
+      },
+      "engines": {
+        "node": ">=14.0.0"
+      },
+      "peerDependencies": {
+        "postcss": "^8.0.0"
+      }
+    },
+    "node_modules/postcss-js": {
+      "version": "4.1.0",
+      "resolved": "https://registry.npmjs.org/postcss-js/-/postcss-js-4.1.0.tgz",
+      "integrity": "sha512-oIAOTqgIo7q2EOwbhb8UalYePMvYoIeRY2YKntdpFQXNosSu3vLrniGgmH9OKs/qAkfoj5oB3le/7mINW1LCfw==",
+      "dev": true,
+      "funding": [
+        {
+          "type": "opencollective",
+          "url": "https://opencollective.com/postcss/"
+        },
+        {
+          "type": "github",
+          "url": "https://github.com/sponsors/ai"
+        }
+      ],
+      "license": "MIT",
+      "dependencies": {
+        "camelcase-css": "^2.0.1"
+      },
+      "engines": {
+        "node": "^12 || ^14 || >= 16"
+      },
+      "peerDependencies": {
+        "postcss": "^8.4.21"
+      }
+    },
+    "node_modules/postcss-load-config": {
+      "version": "6.0.1",
+      "resolved": "https://registry.npmjs.org/postcss-load-config/-/postcss-load-config-6.0.1.tgz",
+      "integrity": "sha512-oPtTM4oerL+UXmx+93ytZVN82RrlY/wPUV8IeDxFrzIjXOLF1pN+EmKPLbubvKHT2HC20xXsCAH2Z+CKV6Oz/g==",
+      "dev": true,
+      "funding": [
+        {
+          "type": "opencollective",
+          "url": "https://opencollective.com/postcss/"
+        },
+        {
+          "type": "github",
+          "url": "https://github.com/sponsors/ai"
+        }
+      ],
+      "license": "MIT",
+      "dependencies": {
+        "lilconfig": "^3.1.1"
+      },
+      "engines": {
+        "node": ">= 18"
+      },
+      "peerDependencies": {
+        "jiti": ">=1.21.0",
+        "postcss": ">=8.0.9",
+        "tsx": "^4.8.1",
+        "yaml": "^2.4.2"
+      },
+      "peerDependenciesMeta": {
+        "jiti": {
+          "optional": true
+        },
+        "postcss": {
+          "optional": true
+        },
+        "tsx": {
+          "optional": true
+        },
+        "yaml": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/postcss-nested": {
+      "version": "6.2.0",
+      "resolved": "https://registry.npmjs.org/postcss-nested/-/postcss-nested-6.2.0.tgz",
+      "integrity": "sha512-HQbt28KulC5AJzG+cZtj9kvKB93CFCdLvog1WFLf1D+xmMvPGlBstkpTEZfK5+AN9hfJocyBFCNiqyS48bpgzQ==",
+      "dev": true,
+      "funding": [
+        {
+          "type": "opencollective",
+          "url": "https://opencollective.com/postcss/"
+        },
+        {
+          "type": "github",
+          "url": "https://github.com/sponsors/ai"
+        }
+      ],
+      "license": "MIT",
+      "dependencies": {
+        "postcss-selector-parser": "^6.1.1"
+      },
+      "engines": {
+        "node": ">=12.0"
+      },
+      "peerDependencies": {
+        "postcss": "^8.2.14"
+      }
+    },
+    "node_modules/postcss-selector-parser": {
+      "version": "6.1.5",
+      "resolved": "https://registry.npmjs.org/postcss-selector-parser/-/postcss-selector-parser-6.1.5.tgz",
+      "integrity": "sha512-TEHFzb5KRDKaOgJ4TYE+0jyJtFbjLvkdVOu0fZ2b6MTWzoqZd4Le+61aEppWkvTlYePgOX4ATL1wsAIPMLTw6Q==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "cssesc": "^3.0.0",
+        "util-deprecate": "^1.0.2"
+      },
+      "engines": {
+        "node": ">=4"
+      }
+    },
+    "node_modules/postcss-value-parser": {
+      "version": "4.2.0",
+      "resolved": "https://registry.npmjs.org/postcss-value-parser/-/postcss-value-parser-4.2.0.tgz",
+      "integrity": "sha512-1NNCs6uurfkVbeXG4S8JFT9t19m45ICnif8zWLd5oPSZ50QnwMfK+H3jv408d4jw/7Bttv5axS5IiHoLaVNHeQ==",
+      "dev": true,
+      "license": "MIT"
+    },
+    "node_modules/prop-types": {
+      "version": "15.8.1",
+      "resolved": "https://registry.npmjs.org/prop-types/-/prop-types-15.8.1.tgz",
+      "integrity": "sha512-oj87CgZICdulUohogVAR7AjlC0327U4el4L6eAvOqCeudMDVU0NThNaV+b9Df4dXgSP1gXMTnPdhfe/2qDH5cg==",
+      "license": "MIT",
+      "dependencies": {
+        "loose-envify": "^1.4.0",
+        "object-assign": "^4.1.1",
+        "react-is": "^16.13.1"
+      }
+    },
+    "node_modules/prop-types/node_modules/react-is": {
+      "version": "16.13.1",
+      "resolved": "https://registry.npmjs.org/react-is/-/react-is-16.13.1.tgz",
+      "integrity": "sha512-24e6ynE2H+OKt4kqsOvNd8kBpV65zoxbA4BVsEOB3ARVWQki/DHzaUoC5KuON/BiccDaCCTZBuOcfZs70kR8bQ==",
+      "license": "MIT"
+    },
+    "node_modules/proxy-from-env": {
+      "version": "2.1.0",
+      "resolved": "https://registry.npmjs.org/proxy-from-env/-/proxy-from-env-2.1.0.tgz",
+      "integrity": "sha512-cJ+oHTW1VAEa8cJslgmUZrc+sjRKgAKl3Zyse6+PV38hZe/V6Z14TbCuXcan9F9ghlz4QrFr2c92TNF82UkYHA==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=10"
+      }
+    },
+    "node_modules/queue-microtask": {
+      "version": "1.2.3",
+      "resolved": "https://registry.npmjs.org/queue-microtask/-/queue-microtask-1.2.3.tgz",
+      "integrity": "sha512-NuaNSa6flKT5JaSYQzJok04JzTL1CA6aGhv5rfLW3PgqA+M2ChpZQnAC8h8i4ZFkBS8X5RqkDBHA7r4hej3K9A==",
+      "dev": true,
+      "funding": [
+        {
+          "type": "github",
+          "url": "https://github.com/sponsors/feross"
+        },
+        {
+          "type": "patreon",
+          "url": "https://www.patreon.com/feross"
+        },
+        {
+          "type": "consulting",
+          "url": "https://feross.org/support"
+        }
+      ],
+      "license": "MIT"
+    },
+    "node_modules/react": {
+      "version": "18.3.1",
+      "resolved": "https://registry.npmjs.org/react/-/react-18.3.1.tgz",
+      "integrity": "sha512-wS+hAgJShR0KhEvPJArfuPVN1+Hz1t0Y6n5jLrGQbkb4urgPE/0Rve+1kMB1v/oWgHgm4WIcV+i7F2pTVj+2iQ==",
+      "license": "MIT",
+      "dependencies": {
+        "loose-envify": "^1.1.0"
+      },
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/react-dom": {
+      "version": "18.3.1",
+      "resolved": "https://registry.npmjs.org/react-dom/-/react-dom-18.3.1.tgz",
+      "integrity": "sha512-5m4nQKp+rZRb09LNH59GM4BxTh9251/ylbKIbpe7TpGxfJ+9kv6BLkLBXIjjspbgbnIBNqlI23tRnTWT0snUIw==",
+      "license": "MIT",
+      "dependencies": {
+        "loose-envify": "^1.1.0",
+        "scheduler": "^0.23.2"
+      },
+      "peerDependencies": {
+        "react": "^18.3.1"
+      }
+    },
+    "node_modules/react-is": {
+      "version": "18.3.1",
+      "resolved": "https://registry.npmjs.org/react-is/-/react-is-18.3.1.tgz",
+      "integrity": "sha512-/LLMVyas0ljjAtoYiPqYiL8VWXzUUdThrmU5+n20DZv+a+ClRoevUzw5JxU+Ieh5/c87ytoTBV9G1FiKfNJdmg==",
+      "license": "MIT"
+    },
+    "node_modules/react-smooth": {
+      "version": "4.0.4",
+      "resolved": "https://registry.npmjs.org/react-smooth/-/react-smooth-4.0.4.tgz",
+      "integrity": "sha512-gnGKTpYwqL0Iii09gHobNolvX4Kiq4PKx6eWBCYYix+8cdw+cGo3do906l1NBPKkSWx1DghC1dlWG9L2uGd61Q==",
+      "license": "MIT",
+      "dependencies": {
+        "fast-equals": "^5.0.1",
+        "prop-types": "^15.8.1",
+        "react-transition-group": "^4.4.5"
+      },
+      "peerDependencies": {
+        "react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0",
+        "react-dom": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"
+      }
+    },
+    "node_modules/react-transition-group": {
+      "version": "4.4.5",
+      "resolved": "https://registry.npmjs.org/react-transition-group/-/react-transition-group-4.4.5.tgz",
+      "integrity": "sha512-pZcd1MCJoiKiBR2NRxeCRg13uCXbydPnmB4EOeRrY7480qNWO8IIgQG6zlDkm6uRMsURXPuKq0GWtiM59a5Q6g==",
+      "license": "BSD-3-Clause",
+      "dependencies": {
+        "@babel/runtime": "^7.5.5",
+        "dom-helpers": "^5.0.1",
+        "loose-envify": "^1.4.0",
+        "prop-types": "^15.6.2"
+      },
+      "peerDependencies": {
+        "react": ">=16.6.0",
+        "react-dom": ">=16.6.0"
+      }
+    },
+    "node_modules/read-cache": {
+      "version": "1.0.2",
+      "resolved": "https://registry.npmjs.org/read-cache/-/read-cache-1.0.2.tgz",
+      "integrity": "sha512-/peqiBB/n07gQGLsWaHho3WfvUyRscw0gYTsEFMhrIe/nWLkYaf5SbKYjGYqtRV3aPwykJgF2VEMo1ac4bnsGA==",
+      "dev": true,
+      "license": "MIT"
+    },
+    "node_modules/readdirp": {
+      "version": "3.6.0",
+      "resolved": "https://registry.npmjs.org/readdirp/-/readdirp-3.6.0.tgz",
+      "integrity": "sha512-hOS089on8RduqdbhvQ5Z37A0ESjsqz6qnRcffsMU3495FuTdqSm+7bhJ29JvIOsBDEEnan5DPu9t3To9VRlMzA==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "picomatch": "^2.2.1"
+      },
+      "engines": {
+        "node": ">=8.10.0"
+      }
+    },
+    "node_modules/recharts": {
+      "version": "2.15.4",
+      "resolved": "https://registry.npmjs.org/recharts/-/recharts-2.15.4.tgz",
+      "integrity": "sha512-UT/q6fwS3c1dHbXv2uFgYJ9BMFHu3fwnd7AYZaEQhXuYQ4hgsxLvsUXzGdKeZrW5xopzDCvuA2N41WJ88I7zIw==",
+      "deprecated": "1.x and 2.x branches are no longer active. Bump to Recharts v3 to receive latest features and bugfixes. See https://github.com/recharts/recharts/wiki/3.0-migration-guide",
+      "license": "MIT",
+      "dependencies": {
+        "clsx": "^2.0.0",
+        "eventemitter3": "^4.0.1",
+        "lodash": "^4.17.21",
+        "react-is": "^18.3.1",
+        "react-smooth": "^4.0.4",
+        "recharts-scale": "^0.4.4",
+        "tiny-invariant": "^1.3.1",
+        "victory-vendor": "^36.6.8"
+      },
+      "engines": {
+        "node": ">=14"
+      },
+      "peerDependencies": {
+        "react": "^16.0.0 || ^17.0.0 || ^18.0.0 || ^19.0.0",
+        "react-dom": "^16.0.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"
+      }
+    },
+    "node_modules/recharts-scale": {
+      "version": "0.4.5",
+      "resolved": "https://registry.npmjs.org/recharts-scale/-/recharts-scale-0.4.5.tgz",
+      "integrity": "sha512-kivNFO+0OcUNu7jQquLXAxz1FIwZj8nrj+YkOKc5694NbjCvcT6aSZiIzNzd2Kul4o4rTto8QVR9lMNtxD4G1w==",
+      "license": "MIT",
+      "dependencies": {
+        "decimal.js-light": "^2.4.1"
+      }
+    },
+    "node_modules/resolve": {
+      "version": "1.22.13",
+      "resolved": "https://registry.npmjs.org/resolve/-/resolve-1.22.13.tgz",
+      "integrity": "sha512-Dj/cW9zBV2aRj6XzCxuGIs3ESZKv02jixne3q6jFZYZ3/Tg09gHHviSMDL4kObh9pqSahdRHEnDoaP2gn8YLhA==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "es-errors": "^1.3.0",
+        "is-core-module": "^2.17.0",
+        "path-parse": "^1.0.7",
+        "supports-preserve-symlinks-flag": "^1.0.0"
+      },
+      "bin": {
+        "resolve": "bin/resolve"
+      },
+      "engines": {
+        "node": ">= 0.4"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/ljharb"
+      }
+    },
+    "node_modules/reusify": {
+      "version": "1.1.0",
+      "resolved": "https://registry.npmjs.org/reusify/-/reusify-1.1.0.tgz",
+      "integrity": "sha512-g6QUff04oZpHs0eG5p83rFLhHeV00ug/Yf9nZM6fLeUrPguBTkTQOdpAWWspMh55TZfVQDPaN3NQJfbVRAxdIw==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "iojs": ">=1.0.0",
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/run-parallel": {
+      "version": "1.2.0",
+      "resolved": "https://registry.npmjs.org/run-parallel/-/run-parallel-1.2.0.tgz",
+      "integrity": "sha512-5l4VyZR86LZ/lDxZTR6jqL8AFE2S0IFLMP26AbjsLVADxHdhB/c0GUsH+y39UfCi3dzz8OlQuPmnaJOMoDHQBA==",
+      "dev": true,
+      "funding": [
+        {
+          "type": "github",
+          "url": "https://github.com/sponsors/feross"
+        },
+        {
+          "type": "patreon",
+          "url": "https://www.patreon.com/feross"
+        },
+        {
+          "type": "consulting",
+          "url": "https://feross.org/support"
+        }
+      ],
+      "license": "MIT",
+      "dependencies": {
+        "queue-microtask": "^1.2.2"
+      }
+    },
+    "node_modules/scheduler": {
+      "version": "0.23.2",
+      "resolved": "https://registry.npmjs.org/scheduler/-/scheduler-0.23.2.tgz",
+      "integrity": "sha512-UOShsPwz7NrMUqhR6t0hWjFduvOzbtv7toDH1/hIrfRNIDBnnBWd0CwJTGvTpngVlmwGCdP9/Zl/tVrDqcuYzQ==",
+      "license": "MIT",
+      "dependencies": {
+        "loose-envify": "^1.1.0"
+      }
+    },
+    "node_modules/source-map-js": {
+      "version": "1.2.2",
+      "resolved": "https://registry.npmjs.org/source-map-js/-/source-map-js-1.2.2.tgz",
+      "integrity": "sha512-KGj/8Y43x35aZVDtt+J4mK1hoLGHULMYfSkODJNQjNDC3oW1PqPoxMwo0pLUsWM/UEGzON/NxeHywEfNXNP3Vw==",
+      "license": "BSD-3-Clause",
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/streamsearch": {
+      "version": "1.1.0",
+      "resolved": "https://registry.npmjs.org/streamsearch/-/streamsearch-1.1.0.tgz",
+      "integrity": "sha512-Mcc5wHehp9aXz1ax6bZUyY5afg9u2rv5cqQI3mRrYkGC8rW2hM02jWuwjtL++LS5qinSyhj2QfLyNsuc+VsExg==",
+      "engines": {
+        "node": ">=10.0.0"
+      }
+    },
+    "node_modules/styled-jsx": {
+      "version": "5.1.1",
+      "resolved": "https://registry.npmjs.org/styled-jsx/-/styled-jsx-5.1.1.tgz",
+      "integrity": "sha512-pW7uC1l4mBZ8ugbiZrcIsiIvVx1UmTfw7UkC3Um2tmfUq9Bhk8IiyEIPl6F8agHgjzku6j0xQEZbfA5uSgSaCw==",
+      "license": "MIT",
+      "dependencies": {
+        "client-only": "0.0.1"
+      },
+      "engines": {
+        "node": ">= 12.0.0"
+      },
+      "peerDependencies": {
+        "react": ">= 16.8.0 || 17.x.x || ^18.0.0-0"
+      },
+      "peerDependenciesMeta": {
+        "@babel/core": {
+          "optional": true
+        },
+        "babel-plugin-macros": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/sucrase": {
+      "version": "3.35.1",
+      "resolved": "https://registry.npmjs.org/sucrase/-/sucrase-3.35.1.tgz",
+      "integrity": "sha512-DhuTmvZWux4H1UOnWMB3sk0sbaCVOoQZjv8u1rDoTV0HTdGem9hkAZtl4JZy8P2z4Bg0nT+YMeOFyVr4zcG5Tw==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "@jridgewell/gen-mapping": "^0.3.2",
+        "commander": "^4.0.0",
+        "lines-and-columns": "^1.1.6",
+        "mz": "^2.7.0",
+        "pirates": "^4.0.1",
+        "tinyglobby": "^0.2.11",
+        "ts-interface-checker": "^0.1.9"
+      },
+      "bin": {
+        "sucrase": "bin/sucrase",
+        "sucrase-node": "bin/sucrase-node"
+      },
+      "engines": {
+        "node": ">=16 || 14 >=14.17"
+      }
+    },
+    "node_modules/supports-preserve-symlinks-flag": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/supports-preserve-symlinks-flag/-/supports-preserve-symlinks-flag-1.0.0.tgz",
+      "integrity": "sha512-ot0WnXS9fgdkgIcePe6RHNk1WA8+muPa6cSjeR3V8K27q9BB1rTE3R1p7Hv0z1ZyAc8s6Vvv8DIyWf681MAt0w==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">= 0.4"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/ljharb"
+      }
+    },
+    "node_modules/swr": {
+      "version": "2.5.1",
+      "resolved": "https://registry.npmjs.org/swr/-/swr-2.5.1.tgz",
+      "integrity": "sha512-BRw55e8r0B7SpDN20CAzoQAHl7y1yP7/Zt7oqUjMv0vSt2u2Xnkm88Ws+VypbV9BXHQVuSuyVq7zMjO16wSExw==",
+      "license": "MIT",
+      "dependencies": {
+        "dequal": "^2.0.3",
+        "use-sync-external-store": "^1.6.0"
+      },
+      "peerDependencies": {
+        "react": "^16.11.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"
+      }
+    },
+    "node_modules/tailwindcss": {
+      "version": "3.4.19",
+      "resolved": "https://registry.npmjs.org/tailwindcss/-/tailwindcss-3.4.19.tgz",
+      "integrity": "sha512-3ofp+LL8E+pK/JuPLPggVAIaEuhvIz4qNcf3nA1Xn2o/7fb7s/TYpHhwGDv1ZU3PkBluUVaF8PyCHcm48cKLWQ==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "@alloc/quick-lru": "^5.2.0",
+        "arg": "^5.0.2",
+        "chokidar": "^3.6.0",
+        "didyoumean": "^1.2.2",
+        "dlv": "^1.1.3",
+        "fast-glob": "^3.3.2",
+        "glob-parent": "^6.0.2",
+        "is-glob": "^4.0.3",
+        "jiti": "^1.21.7",
+        "lilconfig": "^3.1.3",
+        "micromatch": "^4.0.8",
+        "normalize-path": "^3.0.0",
+        "object-hash": "^3.0.0",
+        "picocolors": "^1.1.1",
+        "postcss": "^8.4.47",
+        "postcss-import": "^15.1.0",
+        "postcss-js": "^4.0.1",
+        "postcss-load-config": "^4.0.2 || ^5.0 || ^6.0",
+        "postcss-nested": "^6.2.0",
+        "postcss-selector-parser": "^6.1.2",
+        "resolve": "^1.22.8",
+        "sucrase": "^3.35.0"
+      },
+      "bin": {
+        "tailwind": "lib/cli.js",
+        "tailwindcss": "lib/cli.js"
+      },
+      "engines": {
+        "node": ">=14.0.0"
+      }
+    },
+    "node_modules/thenify": {
+      "version": "3.3.1",
+      "resolved": "https://registry.npmjs.org/thenify/-/thenify-3.3.1.tgz",
+      "integrity": "sha512-RVZSIV5IG10Hk3enotrhvz0T9em6cyHBLkH/YAZuKqd8hRkKhSfCGIcP2KUY0EPxndzANBmNllzWPwak+bheSw==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "any-promise": "^1.0.0"
+      }
+    },
+    "node_modules/thenify-all": {
+      "version": "1.6.0",
+      "resolved": "https://registry.npmjs.org/thenify-all/-/thenify-all-1.6.0.tgz",
+      "integrity": "sha512-RNxQH/qI8/t3thXJDwcstUO4zeqo64+Uy/+sNVRBx4Xn2OX+OZ9oP+iJnNFqplFra2ZUVeKCSa2oVWi3T4uVmA==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "thenify": ">= 3.1.0 < 4"
+      },
+      "engines": {
+        "node": ">=0.8"
+      }
+    },
+    "node_modules/tiny-invariant": {
+      "version": "1.3.3",
+      "resolved": "https://registry.npmjs.org/tiny-invariant/-/tiny-invariant-1.3.3.tgz",
+      "integrity": "sha512-+FbBPE1o9QAYvviau/qC5SE3caw21q3xkvWKBtja5vgqOWIHHJ3ioaq1VPfn/Szqctz2bU/oYeKd9/z5BL+PVg==",
+      "license": "MIT"
+    },
+    "node_modules/tinyglobby": {
+      "version": "0.2.17",
+      "resolved": "https://registry.npmjs.org/tinyglobby/-/tinyglobby-0.2.17.tgz",
+      "integrity": "sha512-wXR/dYpcqKmfWpEdZjiKJOwCNFndD0DMnrW/cYjVGttEkBfVgcLFHoNrlj47mjOVic9yyNu65alsgF4NQyTa2g==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "fdir": "^6.5.0",
+        "picomatch": "^4.0.4"
+      },
+      "engines": {
+        "node": ">=12.0.0"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/SuperchupuDev"
+      }
+    },
+    "node_modules/tinyglobby/node_modules/fdir": {
+      "version": "6.5.0",
+      "resolved": "https://registry.npmjs.org/fdir/-/fdir-6.5.0.tgz",
+      "integrity": "sha512-tIbYtZbucOs0BRGqPJkshJUYdL+SDH7dVM8gjy+ERp3WAUjLEFJE+02kanyHtwjWOnwrKYBiwAmM0p4kLJAnXg==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=12.0.0"
+      },
+      "peerDependencies": {
+        "picomatch": "^3 || ^4"
+      },
+      "peerDependenciesMeta": {
+        "picomatch": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/tinyglobby/node_modules/picomatch": {
+      "version": "4.0.7",
+      "resolved": "https://registry.npmjs.org/picomatch/-/picomatch-4.0.7.tgz",
+      "integrity": "sha512-qcJu88Q2IWqJsDD529JKMdwGm/dvInW4HvQnRwiH9JtihJvzGOscDtHE3x1pBKeUOTysQ8kVmLnJ2kJu7yhcGA==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=12"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/jonschlinkert"
+      }
+    },
+    "node_modules/to-regex-range": {
+      "version": "5.0.1",
+      "resolved": "https://registry.npmjs.org/to-regex-range/-/to-regex-range-5.0.1.tgz",
+      "integrity": "sha512-65P7iz6X5yEr1cwcgvQxbbIw7Uk3gOy5dIdtZ4rDveLqhrdJP+Li/Hx6tyK0NEb+2GCyneCMJiGqrADCSNk8sQ==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "is-number": "^7.0.0"
+      },
+      "engines": {
+        "node": ">=8.0"
+      }
+    },
+    "node_modules/ts-interface-checker": {
+      "version": "0.1.13",
+      "resolved": "https://registry.npmjs.org/ts-interface-checker/-/ts-interface-checker-0.1.13.tgz",
+      "integrity": "sha512-Y/arvbn+rrz3JCKl9C4kVNfTfSm2/mEp5FSz5EsZSANGPSlQrpRI5M4PKF+mJnE52jOO90PnPSc3Ur3bTQw0gA==",
+      "dev": true,
+      "license": "Apache-2.0"
+    },
+    "node_modules/tslib": {
+      "version": "2.9.1",
+      "resolved": "https://registry.npmjs.org/tslib/-/tslib-2.9.1.tgz",
+      "integrity": "sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA==",
+      "license": "0BSD"
+    },
+    "node_modules/typescript": {
+      "version": "5.9.3",
+      "resolved": "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz",
+      "integrity": "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==",
+      "dev": true,
+      "license": "Apache-2.0",
+      "bin": {
+        "tsc": "bin/tsc",
+        "tsserver": "bin/tsserver"
+      },
+      "engines": {
+        "node": ">=14.17"
+      }
+    },
+    "node_modules/undici-types": {
+      "version": "6.21.0",
+      "resolved": "https://registry.npmjs.org/undici-types/-/undici-types-6.21.0.tgz",
+      "integrity": "sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==",
+      "dev": true,
+      "license": "MIT"
+    },
+    "node_modules/update-browserslist-db": {
+      "version": "1.3.4",
+      "resolved": "https://registry.npmjs.org/update-browserslist-db/-/update-browserslist-db-1.3.4.tgz",
+      "integrity": "sha512-t8wonIOdQyOjtPd2VktlBu6QjTVTks6v8bSi7kd0r2Vll8TK1JYDZtRRdbmCHOAMphkZgrzK+L+vXK4pyZ8t4A==",
+      "dev": true,
+      "funding": [
+        {
+          "type": "opencollective",
+          "url": "https://opencollective.com/browserslist"
+        },
+        {
+          "type": "tidelift",
+          "url": "https://tidelift.com/funding/github/npm/browserslist"
+        },
+        {
+          "type": "github",
+          "url": "https://github.com/sponsors/ai"
+        }
+      ],
+      "license": "MIT",
+      "dependencies": {
+        "escalade": "^3.2.0",
+        "picocolors": "^1.1.1"
+      },
+      "bin": {
+        "update-browserslist-db": "cli.js"
+      },
+      "peerDependencies": {
+        "browserslist": ">= 4.21.0"
+      }
+    },
+    "node_modules/use-sync-external-store": {
+      "version": "1.7.0",
+      "resolved": "https://registry.npmjs.org/use-sync-external-store/-/use-sync-external-store-1.7.0.tgz",
+      "integrity": "sha512-6L+EeigHMQhdaIPNIFUKwfWJSwWFQ8gJbJ2DLOs5sDIegTwR9fRxvnM3uciHKjIZhFz+KAv2emhWMRvDmMcY8A==",
+      "license": "MIT",
+      "peerDependencies": {
+        "react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"
+      }
+    },
+    "node_modules/util-deprecate": {
+      "version": "1.0.2",
+      "resolved": "https://registry.npmjs.org/util-deprecate/-/util-deprecate-1.0.2.tgz",
+      "integrity": "sha512-EPD5q1uXyFxJpCrLnCc1nHnq3gOa6DZBocAIiI2TaSCA7VCJ1UJDMagCzIkXNsUYfD1daK//LTEQ8xiIbrHtcw==",
+      "dev": true,
+      "license": "MIT"
+    },
+    "node_modules/victory-vendor": {
+      "version": "36.9.2",
+      "resolved": "https://registry.npmjs.org/victory-vendor/-/victory-vendor-36.9.2.tgz",
+      "integrity": "sha512-PnpQQMuxlwYdocC8fIJqVXvkeViHYzotI+NJrCuav0ZYFoq912ZHBk3mCeuj+5/VpodOjPe1z0Fk2ihgzlXqjQ==",
+      "license": "MIT AND ISC",
+      "dependencies": {
+        "@types/d3-array": "^3.0.3",
+        "@types/d3-ease": "^3.0.0",
+        "@types/d3-interpolate": "^3.0.1",
+        "@types/d3-scale": "^4.0.2",
+        "@types/d3-shape": "^3.1.0",
+        "@types/d3-time": "^3.0.0",
+        "@types/d3-timer": "^3.0.0",
+        "d3-array": "^3.1.6",
+        "d3-ease": "^3.0.1",
+        "d3-interpolate": "^3.0.1",
+        "d3-scale": "^4.0.2",
+        "d3-shape": "^3.1.0",
+        "d3-time": "^3.0.0",
+        "d3-timer": "^3.0.1"
+      }
+    },
+    "node_modules/zustand": {
+      "version": "4.5.7",
+      "resolved": "https://registry.npmjs.org/zustand/-/zustand-4.5.7.tgz",
+      "integrity": "sha512-CHOUy7mu3lbD6o6LJLfllpjkzhHXSBlX8B9+qPddUsIfeF5S/UZ5q0kmCsnRqT1UHFQZchNFDDzMbQsuesHWlw==",
+      "license": "MIT",
+      "dependencies": {
+        "use-sync-external-store": "^1.2.2"
+      },
+      "engines": {
+        "node": ">=12.7.0"
+      },
+      "peerDependencies": {
+        "@types/react": ">=16.8",
+        "immer": ">=9.0.6",
+        "react": ">=16.8"
+      },
+      "peerDependenciesMeta": {
+        "@types/react": {
+          "optional": true
+        },
+        "immer": {
+          "optional": true
+        },
+        "react": {
+          "optional": true
+        }
+      }
+    }
+  }
+}
+
+
+===== package.json =====
+{
+  "scripts": {
+  "dev": "npm --prefix frontend run dev",
+  "build": "npm --prefix frontend run build",
+  "start": "npm --prefix frontend run start"
+  },
+  "dependencies": {
+    "next": "14.2.15",
+    "react": "^18",
+    "react-dom": "^18",
+    "swr": "^2",
+    "axios": "^1",
+    "zustand": "^4",
+    "recharts": "^2"
+  },
+  "devDependencies": {
+    "typescript": "^5",
+    "@types/node": "^20",
+    "@types/react": "^18",
+    "tailwindcss": "^3",
+    "postcss": "^8",
+    "autoprefixer": "^10"
+  }
+}
+

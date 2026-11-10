@@ -1,0 +1,43 @@
+# Dependencies
+node_modules/
+.pnp/
+.pnp.js
+
+# Next.js Build Outputs
+.next/
+frontend/.next/
+out/
+build/
+dist/
+
+# Python Virtual Environments & Caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+fin_app/
+fin_app.venv/
+backend/venv/
+backend/finance/
+
+# Environment Variables & Secrets
+.env
+.env*.local
+.env.local
+frontend/.env.local
+backend/.env
+backend/.env.local
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Large model / data caches
+*.keras
+*.parquet
